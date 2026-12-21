@@ -11,9 +11,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <vector>
 #include <memory>
+#include <string>
 #include <utility>
 #include <unordered_map>
 #include <unordered_set>
@@ -111,6 +113,20 @@ struct NodeHandle {
 };
 
 std::vector<std::unique_ptr<RepositoryInstance>> repositories;
+std::vector<std::string> repositoryOwners;
+std::vector<std::string> repositoryNames;
+int selectedRepositoryIndex = 0;
+
+enum class RepositoryPopup { None, Add, List, ConfirmRemove };
+RepositoryPopup repositoryPopup = RepositoryPopup::Add; // Ask for a URL on startup.
+std::string repositoryUrlInput;
+std::string repositoryInputError;
+int pendingRemovalIndex = -1;
+bool uiPointerCaptured = false;
+bool uiPointerHoverClickable = false;
+bool previousUiHoverState = false;
+bool repositoryInputDomVisible = false;
+
 NodeHandle hoveredNode;
 NodeHandle pressedNode;
 Vector2 nodePressPosition = { 0, 0 };
@@ -127,6 +143,9 @@ void InitializeGraph()
         CreateDummyRepository("demo-user", "project-atlas"), Vector2{-650.0f, 0.0f}));
     repositories.push_back(std::make_unique<RepositoryInstance>(
         CreateDummyRepository("demo-user", "wellnest"), Vector2{650.0f, 0.0f}));
+    repositoryOwners = {"demo-user", "demo-user"};
+    repositoryNames = {"project-atlas", "wellnest"};
+    selectedRepositoryIndex = 0;
 
     // Open a different branch in each repository to demonstrate independence.
     for (std::size_t i = 0; i < repositories.size(); ++i) {
@@ -950,10 +969,12 @@ NodeHandle GetNodeAtPosition(Vector2 mouseWorld)
 // ============================================================
 
 struct BrowserMouseInput {
-    int buttons;
-    int pressed;
-    int released;
+    int buttons = 0;
+    int pressed = 0;
+    int released = 0;
 };
+
+BrowserMouseInput frameMouseInput;
 
 // ============================================================
 // INSTALL BROWSER INPUT LISTENERS
@@ -1079,6 +1100,9 @@ void SetupPointerTracking()
             return;
         }
 
+        canvas.setAttribute("tabindex", "0");
+        canvas.style.outline = "none";
+        canvas.addEventListener("pointerdown", () => canvas.focus());
         if (window.__graphInputInstalled)
             return;
 
@@ -1202,9 +1226,8 @@ BrowserMouseInput ReadBrowserMouseInput()
 
 void SetCanvasCursor(CursorStyle style)
 {
-    if (currentCursor == style)
-        return;
-
+    // Re-apply the browser cursor every frame. Raylib/Emscripten can update
+    // the canvas cursor independently, so a cached C++ state is not enough.
     const char* cssCursor = "default";
 
     switch (style) {
@@ -1229,10 +1252,17 @@ void SetCanvasCursor(CursorStyle style)
     }
 
     EM_ASM({
+        const cursor = UTF8ToString($0);
         const canvas = document.getElementById("canvas");
 
+        // Use important inline styles so stage/canvas styles from the
+        // Emscripten shell cannot overwrite the UI cursor state.
         if (canvas)
-            canvas.style.cursor = UTF8ToString($0);
+            canvas.style.setProperty("cursor", cursor, "important");
+        if (document.documentElement)
+            document.documentElement.style.setProperty("cursor", cursor, "important");
+        if (document.body)
+            document.body.style.setProperty("cursor", cursor, "important");
     }, cssCursor);
 
     currentCursor = style;
@@ -1244,6 +1274,16 @@ void SetCanvasCursor(CursorStyle style)
 
 void UpdatePointerState(Vector2 mouse)
 {
+    // Repository controls use the normal browser arrow cursor, not the canvas
+    // grab/hand cursor. The native URL input keeps its own text I-beam cursor.
+    if (uiPointerCaptured) {
+        pointerState = PointerState::Idle;
+        // Popup surfaces keep the normal arrow. Only actionable controls use
+        // the pointing-hand cursor; the HTML URL input supplies its own I-beam.
+        SetCanvasCursor(uiPointerHoverClickable ? CursorStyle::Pointer : CursorStyle::Default);
+        return;
+    }
+
     if (draggingCanvas || draggingRepository) {
         pointerState = PointerState::DraggingCanvas;
         SetCanvasCursor(CursorStyle::Grabbing);
@@ -1265,7 +1305,14 @@ void UpdatePointerState(Vector2 mouse)
 
 void UpdateCamera()
 {
-    BrowserMouseInput input = ReadBrowserMouseInput();
+    if (uiPointerCaptured) {
+        pressedNode = {};
+        draggingCanvas = false;
+        draggingRepository = false;
+        previousLeftButtonHeld = IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+        return;
+    }
+    BrowserMouseInput input = frameMouseInput;
     const Vector2 mouse = GetMousePosition();
     const bool leftPressed = (input.pressed & LEFT_BUTTON_MASK) != 0;
     const bool middlePressed = (input.pressed & MIDDLE_BUTTON_MASK) != 0;
@@ -1944,7 +1991,7 @@ float GetMovementHighlight(const NodeAnimation& animation)
 
 void DrawGraphShapes()
 {
-    const bool leftHeld = (ReadBrowserMouseInput().buttons & LEFT_BUTTON_MASK) != 0;
+    const bool leftHeld = (frameMouseInput.buttons & LEFT_BUTTON_MASK) != 0;
     const WorldViewport view = GetWorldViewport();
     auto darken = [](Color c, float amount) { return Color{(unsigned char)(c.r*(1-amount)), (unsigned char)(c.g*(1-amount)), (unsigned char)(c.b*(1-amount)), c.a}; };
 
@@ -2245,11 +2292,442 @@ void DrawGraphText()
 }
 
 // ============================================================
+// REPOSITORY MANAGEMENT UI (dummy data until GitHub API integration)
+// ============================================================
+
+Rectangle GetRepositoryButtonRect() {
+    if (GetScreenWidth() < 520)
+        return { static_cast<float>(GetScreenWidth()) - 214.0f, 16.0f, 126.0f, 40.0f };
+    return { static_cast<float>(GetScreenWidth()) - 306.0f, 16.0f, 174.0f, 42.0f };
+}
+
+Rectangle GetAddButtonRect() {
+    if (GetScreenWidth() < 520)
+        return { static_cast<float>(GetScreenWidth()) - 80.0f, 16.0f, 64.0f, 40.0f };
+    return { static_cast<float>(GetScreenWidth()) - 124.0f, 16.0f, 108.0f, 42.0f };
+}
+
+bool PointInRect(Vector2 point, Rectangle rect) {
+    return CheckCollisionPointRec(point, rect);
+}
+
+bool ParseGitHubRepositoryUrl(const std::string& input, std::string& owner, std::string& name) {
+    std::string value = input;
+    const std::string prefix = "https://github.com/";
+    const std::string httpPrefix = "http://github.com/";
+    const std::string shortPrefix = "github.com/";
+    if (value.rfind(prefix, 0) == 0) value.erase(0, prefix.size());
+    else if (value.rfind(httpPrefix, 0) == 0) value.erase(0, httpPrefix.size());
+    else if (value.rfind(shortPrefix, 0) == 0) value.erase(0, shortPrefix.size());
+    else return false;
+
+    while (!value.empty() && value.back() == '/') value.pop_back();
+    const std::size_t slash = value.find('/');
+    if (slash == std::string::npos) return false;
+    owner = value.substr(0, slash);
+    name = value.substr(slash + 1);
+    const std::size_t extra = name.find('/');
+    if (extra != std::string::npos) name = name.substr(0, extra);
+    if (name.size() > 4 && name.substr(name.size() - 4) == ".git") name.resize(name.size() - 4);
+    if (owner.empty() || name.empty()) return false;
+    if (owner == "." || owner == ".." || name == "." || name == "..") return false;
+    return true;
+}
+
+void AddDummyRepositoryFromInput() {
+    std::string owner, name;
+    if (!ParseGitHubRepositoryUrl(repositoryUrlInput, owner, name)) {
+        repositoryInputError = "Enter a valid github.com/owner/repository URL.";
+        return;
+    }
+    for (std::size_t i = 0; i < repositoryNames.size(); ++i) {
+        if (repositoryOwners[i] == owner && repositoryNames[i] == name) {
+            repositoryInputError = "This repository is already loaded.";
+            return;
+        }
+    }
+    const float x = (repositories.size() % 2 == 0 ? -1.0f : 1.0f) *
+                    (650.0f + 180.0f * static_cast<float>(repositories.size() / 2));
+    repositories.push_back(std::make_unique<RepositoryInstance>(
+        CreateDummyRepository(owner, name), Vector2{x, 0.0f}));
+    repositoryOwners.push_back(owner);
+    repositoryNames.push_back(name);
+    selectedRepositoryIndex = static_cast<int>(repositories.size()) - 1;
+    camera.target = repositories.back()->origin;
+    autoCameraPanActive = false;
+    autoCameraZoomActive = false;
+    repositoryUrlInput.clear();
+    repositoryInputError.clear();
+    repositoryPopup = RepositoryPopup::None;
+    needsRedraw = true;
+}
+
+void RemoveSelectedRepository() {
+    if (pendingRemovalIndex < 0 || pendingRemovalIndex >= static_cast<int>(repositories.size())) return;
+    const int removed = pendingRemovalIndex;
+    repositories.erase(repositories.begin() + removed);
+    repositoryOwners.erase(repositoryOwners.begin() + removed);
+    repositoryNames.erase(repositoryNames.begin() + removed);
+    if (repositories.empty()) {
+        selectedRepositoryIndex = -1;
+        repositoryPopup = RepositoryPopup::Add;
+        repositoryUrlInput.clear();
+    } else {
+        selectedRepositoryIndex = std::clamp(selectedRepositoryIndex, 0, static_cast<int>(repositories.size()) - 1);
+        if (removed < selectedRepositoryIndex) --selectedRepositoryIndex;
+        camera.target = repositories[selectedRepositoryIndex]->origin;
+        repositoryPopup = RepositoryPopup::List;
+    }
+    hoveredNode = {};
+    pressedNode = {};
+    draggingCanvas = false;
+    draggingRepository = false;
+    pendingRemovalIndex = -1;
+    autoCameraPanActive = false;
+    autoCameraZoomActive = false;
+    needsRedraw = true;
+}
+
+void UpdateRepositoryTextInput(const Rectangle& inputRect, bool visible) {
+    // A real HTML input supplies native caret, mouse selection, keyboard editing,
+    // and the browser's right-click paste menu while the canvas draws its frame.
+    EM_ASM({
+        const canvas = document.getElementById("canvas");
+        if (!canvas) return;
+        let input = document.getElementById("repository-url-input");
+        if (!input) {
+            input = document.createElement("input");
+            input.id = "repository-url-input";
+            input.type = "text";
+            input.autocomplete = "off";
+            input.spellcheck = false;
+            input.placeholder = "https://github.com/owner/repository";
+            input.style.position = "absolute";
+            input.style.zIndex = "20";
+            input.style.boxSizing = "border-box";
+            input.style.padding = "0 12px";
+            input.style.border = "0";
+            input.style.outline = "none";
+            input.style.background = "transparent";
+            input.style.color = "#f2f3f5";
+            input.style.font = "13px sans-serif";
+            input.style.caretColor = "#f2f3f5";
+            input.style.userSelect = "text";
+            input.style.webkitUserSelect = "text";
+            input.style.pointerEvents = "auto";
+            input.style.setProperty("cursor", "text", "important");
+            input.addEventListener("input", () => { window.__repositoryUrlValue = input.value; });
+            input.addEventListener("keydown", (event) => {
+                // Keep native text-editing shortcuts inside the HTML input.
+                // Do not prevent their browser defaults: Ctrl/Cmd+A must select
+                // all text and Backspace/Delete must edit the selected text.
+                const isTextEditingKey =
+                    ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") ||
+                    event.key === "Backspace" || event.key === "Delete" ||
+                    event.key === "ArrowLeft" || event.key === "ArrowRight" ||
+                    event.key === "Home" || event.key === "End";
+                if (isTextEditingKey) {
+                    event.stopPropagation();
+                    return;
+                }
+                if (event.key === "Enter") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    window.__repositorySubmit = true;
+                }
+                if (event.key === "Escape") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    window.__repositoryEscape = true;
+                }
+            });
+            document.body.appendChild(input);
+            window.__repositoryInputShouldFocus = true;
+        }
+        const visible = $0;
+        if (!visible) {
+            input.style.display = "none";
+            return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        const sx = rect.width / canvas.width;
+        const sy = rect.height / canvas.height;
+        input.style.display = "block";
+        input.style.left = (rect.left + $1 * sx) + "px";
+        input.style.top = (rect.top + $2 * sy) + "px";
+        input.style.width = ($3 * sx) + "px";
+        input.style.height = ($4 * sy) + "px";
+        if (document.activeElement !== input && input.value !== UTF8ToString($5))
+            input.value = UTF8ToString($5);
+        window.__repositoryUrlValue = input.value;
+        if (window.__repositoryInputShouldFocus && document.activeElement !== input) {
+            input.focus();
+            input.setSelectionRange(input.value.length, input.value.length);
+            window.__repositoryInputShouldFocus = false;
+        }
+    }, visible ? 1 : 0, inputRect.x, inputRect.y, inputRect.width, inputRect.height, repositoryUrlInput.c_str());
+
+    if (!visible) return;
+    const int valuePtr = EM_ASM_INT({
+        const value = window.__repositoryUrlValue || "";
+        const size = lengthBytesUTF8(value) + 1;
+        const ptr = _malloc(size);
+        stringToUTF8(value, ptr, size);
+        return ptr;
+    });
+    if (valuePtr) {
+        repositoryUrlInput = reinterpret_cast<const char*>(valuePtr);
+        std::free(reinterpret_cast<void*>(valuePtr));
+    }
+}
+
+void UpdateRepositoryUI() {
+    const Vector2 mouse = GetMousePosition();
+    int hoverTarget = 0;
+    if (PointInRect(mouse, GetRepositoryButtonRect())) hoverTarget = 1;
+    else if (PointInRect(mouse, GetAddButtonRect())) hoverTarget = 2;
+    if (repositoryPopup == RepositoryPopup::Add) {
+        const float pw = std::min(440.0f, static_cast<float>(GetScreenWidth()) - 32.0f);
+        const float ph = 250.0f;
+        Rectangle panel{(GetScreenWidth() - pw) * 0.5f, (GetScreenHeight() - ph) * 0.5f, pw, ph};
+        Rectangle add{panel.x + 24, panel.y + ph - 62, pw - 48, 40};
+        if (PointInRect(mouse, add)) hoverTarget = 3;
+    } else if (repositoryPopup == RepositoryPopup::List) {
+        const float pw = std::min(440.0f, static_cast<float>(GetScreenWidth()) - 32.0f);
+        const float ph = std::min(420.0f, 126.0f + static_cast<float>(repositories.size()) * 58.0f);
+        Rectangle panel{(GetScreenWidth() - pw) * 0.5f, (GetScreenHeight() - ph) * 0.5f, pw, ph};
+        Rectangle add{panel.x + pw - 164, panel.y + 16, 140, 38};
+        if (PointInRect(mouse, add)) hoverTarget = 4;
+        float rowY = panel.y + 68;
+        for (std::size_t i = 0; i < repositories.size(); ++i, rowY += 54) {
+            Rectangle row{panel.x + 24, rowY, pw - 48, 46};
+            Rectangle remove{row.x + row.width - 42, row.y + 6, 34, 34};
+            if (PointInRect(mouse, remove)) { hoverTarget = 5; break; }
+            if (PointInRect(mouse, row)) hoverTarget = 6;
+        }
+    } else if (repositoryPopup == RepositoryPopup::ConfirmRemove) {
+        const float pw = std::min(440.0f, static_cast<float>(GetScreenWidth()) - 32.0f);
+        const float ph = 190.0f;
+        Rectangle panel{(GetScreenWidth() - pw) * 0.5f, (GetScreenHeight() - ph) * 0.5f, pw, ph};
+        Rectangle cancel{panel.x + 24.0f, panel.y + ph - 58.0f, (pw - 56.0f) * 0.5f, 38.0f};
+        Rectangle confirm{cancel.x + cancel.width + 8.0f, cancel.y, cancel.width, 38.0f};
+        if (PointInRect(mouse, cancel) || PointInRect(mouse, confirm)) hoverTarget = 7;
+    }
+    static int previousHoverTarget = -1;
+    if (hoverTarget != previousHoverTarget) needsRedraw = true;
+    previousHoverTarget = hoverTarget;
+    const bool clicked = (frameMouseInput.pressed & LEFT_BUTTON_MASK) != 0;
+
+    // Apply popup/button cursor state here, after hit-testing. UpdateCamera()
+    // intentionally exits early while UI owns the pointer, so cursor changes
+    // must not depend on UpdatePointerState() being reached later in that path.
+    auto applyUiCursor = [&]() {
+        const bool overToolbarButton =
+            PointInRect(mouse, GetRepositoryButtonRect()) ||
+            PointInRect(mouse, GetAddButtonRect());
+        uiPointerCaptured =
+            repositoryPopup != RepositoryPopup::None || overToolbarButton;
+        uiPointerHoverClickable = hoverTarget >= 1 && hoverTarget <= 7;
+
+        if (uiPointerCaptured) {
+            // Popup surfaces use the regular arrow. The input overlay keeps
+            // its own text/I-beam cursor; actionable controls use a pointer.
+            SetCanvasCursor(uiPointerHoverClickable
+                ? CursorStyle::Pointer
+                : CursorStyle::Default);
+        }
+    };
+
+    if (repositoryPopup != RepositoryPopup::Add) {
+        Rectangle unusedInput{0, 0, 0, 0};
+        UpdateRepositoryTextInput(unusedInput, false);
+    }
+
+    if (repositoryPopup == RepositoryPopup::None) {
+        if (clicked && PointInRect(mouse, GetRepositoryButtonRect())) {
+            repositoryPopup = RepositoryPopup::List;
+            needsRedraw = true;
+        } else if (clicked && PointInRect(mouse, GetAddButtonRect())) {
+            repositoryPopup = RepositoryPopup::Add;
+            repositoryInputError.clear();
+            EM_ASM({ window.__repositoryInputShouldFocus = true; });
+            needsRedraw = true;
+        }
+        applyUiCursor();
+        return;
+    }
+
+    const float panelWidth = std::min(440.0f, static_cast<float>(GetScreenWidth()) - 32.0f);
+    const float panelHeight = repositoryPopup == RepositoryPopup::List
+        ? std::min(420.0f, 126.0f + static_cast<float>(repositories.size()) * 58.0f)
+        : (repositoryPopup == RepositoryPopup::ConfirmRemove ? 190.0f : 250.0f);
+    Rectangle panel{(GetScreenWidth() - panelWidth) * 0.5f,
+                    (GetScreenHeight() - panelHeight) * 0.5f, panelWidth, panelHeight};
+    if (clicked && !PointInRect(mouse, panel)) {
+        repositoryPopup = RepositoryPopup::None;
+        needsRedraw = true;
+        applyUiCursor();
+        return;
+    }
+
+    const float left = panel.x + 24.0f;
+    const float right = panel.x + panel.width - 24.0f;
+    if (repositoryPopup == RepositoryPopup::Add) {
+        Rectangle input{panel.x + 24, panel.y + 94, panel.width - 48, 46};
+        UpdateRepositoryTextInput(input, true);
+        const bool submitFromInput = EM_ASM_INT({ const value = !!window.__repositorySubmit; window.__repositorySubmit = false; return value ? 1 : 0; });
+        const bool escapeFromInput = EM_ASM_INT({ const value = !!window.__repositoryEscape; window.__repositoryEscape = false; return value ? 1 : 0; });
+        if (escapeFromInput) { repositoryPopup = repositories.empty() ? RepositoryPopup::Add : RepositoryPopup::None; needsRedraw = true; applyUiCursor(); return; }
+        if (submitFromInput) { AddDummyRepositoryFromInput(); UpdateRepositoryTextInput(input, false); needsRedraw = true; applyUiCursor(); return; }
+        Rectangle addRect{left, panel.y + panel.height - 62.0f, panel.width - 48.0f, 40.0f};
+        if (clicked && PointInRect(mouse, addRect)) AddDummyRepositoryFromInput();
+    } else if (repositoryPopup == RepositoryPopup::List) {
+        float rowY = panel.y + 68.0f;
+        for (std::size_t i = 0; i < repositories.size(); ++i) {
+            Rectangle row{left, rowY, panel.width - 48.0f, 46.0f};
+            Rectangle remove{row.x + row.width - 42.0f, rowY + 6.0f, 34.0f, 34.0f};
+            if (clicked && PointInRect(mouse, remove)) {
+                pendingRemovalIndex = static_cast<int>(i);
+                repositoryPopup = RepositoryPopup::ConfirmRemove;
+                needsRedraw = true;
+                break;
+            }
+            if (clicked && PointInRect(mouse, row)) {
+                selectedRepositoryIndex = static_cast<int>(i);
+                camera.target = repositories[i]->origin;
+                autoCameraPanActive = false;
+                autoCameraZoomActive = false;
+                repositoryPopup = RepositoryPopup::None;
+                needsRedraw = true;
+                break;
+            }
+            rowY += 54.0f;
+        }
+        Rectangle addRect{panel.x + panel.width - 164.0f, panel.y + 16.0f, 140.0f, 38.0f};
+        if (clicked && PointInRect(mouse, addRect)) {
+            repositoryPopup = RepositoryPopup::Add;
+            repositoryInputError.clear();
+            EM_ASM({ window.__repositoryInputShouldFocus = true; });
+            needsRedraw = true;
+        }
+    } else if (repositoryPopup == RepositoryPopup::ConfirmRemove) {
+        Rectangle cancelRect{left, panel.y + panel.height - 58.0f, (panel.width - 56.0f) * 0.5f, 38.0f};
+        Rectangle confirmRect{cancelRect.x + cancelRect.width + 8.0f, cancelRect.y, cancelRect.width, 38.0f};
+        if (clicked && PointInRect(mouse, cancelRect)) repositoryPopup = RepositoryPopup::List;
+        else if (clicked && PointInRect(mouse, confirmRect)) RemoveSelectedRepository();
+        needsRedraw = true;
+    }
+    applyUiCursor();
+}
+void DrawRepositoryUI() {
+    const Color panelColor{31, 35, 44, 248};
+    const Color surfaceColor{43, 48, 59, 255};
+    const Color mutedColor{160, 168, 182, 255};
+    const Vector2 mouse = GetMousePosition();
+    auto buttonFill = [&](Rectangle rect) {
+        return PointInRect(mouse, rect) ? Color{62, 68, 79, 255} : Color{43, 48, 59, 255};
+    };
+
+    Rectangle repoButton = GetRepositoryButtonRect();
+    DrawRectangleRounded(repoButton, 0.25f, 8, buttonFill(repoButton));
+    DrawRectangleRoundedLinesEx(repoButton, 0.25f, 8, 1.0f, Color{75, 83, 96, 255});
+    const char* repositoriesLabel = GetScreenWidth() < 520 ? "Repos" : "Repositories";
+    Rectangle repositoriesLabelRect{repoButton.x + 8.0f, repoButton.y + 3.0f,
+        repoButton.width - 38.0f, repoButton.height - 6.0f};
+    DrawTextCentered(repositoriesLabel, repositoriesLabelRect, 600, 16, RAYWHITE);
+    char count[24]; snprintf(count, sizeof(count), "%d", static_cast<int>(repositories.size()));
+    DrawCircle(repoButton.x + repoButton.width - 22, repoButton.y + 21, 11, Color{62, 68, 79, 255});
+    Rectangle countRect{repoButton.x + repoButton.width - 33.0f, repoButton.y + 10.0f, 22.0f, 22.0f};
+    DrawTextCentered(count, countRect, 600, 13, RAYWHITE);
+
+    Rectangle addButton = GetAddButtonRect();
+    DrawRectangleRounded(addButton, 0.25f, 8, buttonFill(addButton));
+    DrawRectangleRoundedLinesEx(addButton, 0.25f, 8, 1.0f, Color{75, 83, 96, 255});
+    DrawTextCentered(GetScreenWidth() < 520 ? "+" : "+ Add", addButton, 600, 15, RAYWHITE);
+
+    if (repositoryPopup == RepositoryPopup::None) return;
+
+    DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Color{0, 0, 0, 145});
+    const float panelWidth = std::min(440.0f, static_cast<float>(GetScreenWidth()) - 32.0f);
+    const float panelHeight = repositoryPopup == RepositoryPopup::List
+        ? std::min(420.0f, 126.0f + static_cast<float>(repositories.size()) * 58.0f)
+        : (repositoryPopup == RepositoryPopup::ConfirmRemove ? 190.0f : 250.0f);
+    Rectangle panel{(GetScreenWidth() - panelWidth) * 0.5f,
+                    (GetScreenHeight() - panelHeight) * 0.5f, panelWidth, panelHeight};
+    DrawRectangleRounded(panel, 0.045f, 12, panelColor);
+    DrawRectangleRoundedLinesEx(panel, 0.045f, 12, 1.0f, Color{75, 85, 102, 255});
+
+    if (repositoryPopup == RepositoryPopup::Add) {
+        DrawScreenText("Add GitHub repository", {panel.x + 24, panel.y + 22}, 600, 21, RAYWHITE);
+        DrawScreenText("Paste a public repository URL", {panel.x + 24, panel.y + 58}, 400, 14, mutedColor);
+        Rectangle input{panel.x + 24, panel.y + 94, panel.width - 48, 46};
+        DrawRectangleRounded(input, 0.12f, 8, surfaceColor);
+        DrawRectangleRoundedLinesEx(input, 0.12f, 8, 1.0f, Color{91, 105, 126, 255});
+        // Text, caret and selection are rendered by the native HTML input overlay.
+        if (!repositoryInputError.empty()) DrawScreenText(repositoryInputError.c_str(), {panel.x + 24, panel.y + 150}, 400, 12, Color{225, 145, 145, 255});
+        else DrawScreenText("Demo mode: creates a sample graph, not live data yet.", {panel.x + 24, panel.y + 151}, 400, 12, mutedColor);
+        Rectangle add{panel.x + 24, panel.y + panel.height - 62, panel.width - 48, 40};
+        DrawRectangleRounded(add, 0.2f, 8, buttonFill(add));
+        DrawRectangleRoundedLinesEx(add, 0.2f, 8, 1.0f, Color{75, 83, 96, 255});
+        DrawTextCentered("Add repository", add, 600, 15, RAYWHITE);
+    } else if (repositoryPopup == RepositoryPopup::List) {
+        DrawScreenText("Loaded repositories", {panel.x + 24, panel.y + 22}, 600, 21, RAYWHITE);
+        float rowY = panel.y + 68.0f;
+        for (std::size_t i = 0; i < repositories.size(); ++i) {
+            Rectangle row{panel.x + 24, rowY, panel.width - 48, 46};
+            const bool rowHover = PointInRect(mouse, row);
+            const Color rowColor = rowHover ? Color{57, 63, 74, 255} : surfaceColor;
+            DrawRectangleRounded(row, 0.12f, 8, rowColor);
+            DrawScreenText(repositoryNames[i].c_str(), {row.x + 12, row.y + 6}, 600, 15, RAYWHITE);
+            DrawScreenText(repositoryOwners[i].c_str(), {row.x + 12, row.y + 25}, 400, 11, mutedColor);
+            Rectangle remove{row.x + row.width - 42.0f, row.y + 6.0f, 34.0f, 34.0f};
+            DrawRectangleRounded(remove, 0.2f, 8, PointInRect(mouse, remove) ? Color{83, 67, 70, 255} : Color{54, 55, 63, 255});
+            // Draw the remove icon geometrically so it renders regardless of font glyph support.
+            const Color removeIconColor{205, 190, 190, 255};
+            const Vector2 removeCenter{
+                remove.x + remove.width * 0.5f,
+                remove.y + remove.height * 0.5f
+            };
+            DrawLineEx(
+                {removeCenter.x - 4.5f, removeCenter.y - 4.5f},
+                {removeCenter.x + 4.5f, removeCenter.y + 4.5f},
+                2.0f, removeIconColor);
+            DrawLineEx(
+                {removeCenter.x + 4.5f, removeCenter.y - 4.5f},
+                {removeCenter.x - 4.5f, removeCenter.y + 4.5f},
+                2.0f, removeIconColor);
+            rowY += 54.0f;
+        }
+        Rectangle add{panel.x + panel.width - 164.0f, panel.y + 16.0f, 140.0f, 38.0f};
+        DrawRectangleRounded(add, 0.2f, 8, buttonFill(add));
+        DrawRectangleRoundedLinesEx(add, 0.2f, 8, 1.0f, Color{75, 83, 96, 255});
+        DrawTextCentered("+ Add repository", add, 600, 13, RAYWHITE);
+    } else {
+        DrawScreenText("Remove repository?", {panel.x + 24, panel.y + 24}, 600, 20, RAYWHITE);
+        std::string message = pendingRemovalIndex >= 0 && pendingRemovalIndex < static_cast<int>(repositoryNames.size())
+            ? "Remove " + repositoryNames[pendingRemovalIndex] + " from this visualizer?"
+            : "Remove this repository from the visualizer?";
+        DrawScreenText(message.c_str(), {panel.x + 24, panel.y + 64}, 400, 14, mutedColor);
+        DrawScreenText("This will not delete anything on GitHub.", {panel.x + 24, panel.y + 86}, 400, 12, mutedColor);
+        Rectangle cancel{panel.x + 24, panel.y + panel.height - 58, (panel.width - 56) * 0.5f, 38};
+        Rectangle confirm{cancel.x + cancel.width + 8, cancel.y, cancel.width, 38};
+        DrawRectangleRounded(cancel, 0.2f, 8, buttonFill(cancel));
+        DrawRectangleRoundedLinesEx(cancel, 0.2f, 8, 1.0f, Color{75, 83, 96, 255});
+        DrawTextCentered("Cancel", cancel, 500, 14, RAYWHITE);
+        DrawRectangleRounded(confirm, 0.2f, 8, PointInRect(mouse, confirm) ? Color{91, 65, 68, 255} : Color{68, 54, 58, 255});
+        DrawRectangleRoundedLinesEx(confirm, 0.2f, 8, 1.0f, Color{105, 78, 81, 255});
+        DrawTextCentered("Remove", confirm, 600, 14, RAYWHITE);
+    }
+}
+
+// ============================================================
 // MAIN DRAW LOOP
 // ============================================================
 
 void UpdateDrawFrame()
 {
+    frameMouseInput = ReadBrowserMouseInput();
+    UpdateRepositoryUI();
     UpdateCamera();
     bool animationActive = false;
     const float deltaTime = std::min(GetFrameTime(), 0.05f);
@@ -2327,6 +2805,7 @@ void UpdateDrawFrame()
         GRAY
     );
 
+    DrawRepositoryUI();
     EndDrawing();
 }
 
@@ -2366,6 +2845,8 @@ int main()
     EM_ASM({
         const canvas = document.getElementById("canvas");
         if (canvas) {
+            canvas.setAttribute("tabindex", "0");
+            canvas.style.outline = "none";
             canvas.style.touchAction = "none";
             canvas.style.width = "100vw";
             canvas.style.height = "100vh";
