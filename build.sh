@@ -21,7 +21,6 @@ SOURCES=(
     "$ROOT_DIR/src/graph/graph.cpp"
     "$ROOT_DIR/src/graph/repository.cpp"
     "$ROOT_DIR/src/layout/radial_layout.cpp"
-    "$ROOT_DIR/src/layout/angular_allocator.cpp"
     "$ROOT_DIR/src/spatial/quadtree.cpp"
 )
 
