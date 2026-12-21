@@ -843,11 +843,119 @@ NodeHandle GetNodeAtPosition(Vector2 mouseWorld)
 struct BrowserMouseInput {
     int buttons;
     int pressed;
+    int released;
 };
 
 // ============================================================
 // INSTALL BROWSER INPUT LISTENERS
 // ============================================================
+
+// ============================================================
+// TOUCH INPUT (mobile)
+// ============================================================
+
+float previousPinchDistance = 0.0f;
+Vector2 previousTouchMidpoint{0, 0};
+bool multiTouchActive = false;
+
+EM_BOOL OnBrowserTouch(int eventType, const EmscriptenTouchEvent* event, void*)
+{
+    if (eventType == EMSCRIPTEN_EVENT_TOUCHSTART ||
+        eventType == EMSCRIPTEN_EVENT_TOUCHMOVE) {
+        if (event->numTouches >= 2) {
+            const auto& a = event->touches[0];
+            const auto& b = event->touches[1];
+            const Vector2 midpoint{
+                (a.targetX + b.targetX) * 0.5f,
+                (a.targetY + b.targetY) * 0.5f
+            };
+            const float dx = b.targetX - a.targetX;
+            const float dy = b.targetY - a.targetY;
+            const float distance = std::sqrt(dx * dx + dy * dy);
+
+            if (eventType == EMSCRIPTEN_EVENT_TOUCHMOVE && multiTouchActive &&
+                previousPinchDistance > 1.0f && distance > 1.0f) {
+                const Vector2 before = GetScreenToWorld2D(midpoint, camera);
+            const float ratio = distance / previousPinchDistance;
+            camera.zoom = std::clamp(camera.zoom * ratio, 0.2f, 4.0f);
+            const Vector2 after = GetScreenToWorld2D(midpoint, camera);
+            camera.target.x += before.x - after.x;
+            camera.target.y += before.y - after.y;
+
+            camera.target.x -= (midpoint.x - previousTouchMidpoint.x) / camera.zoom;
+            camera.target.y -= (midpoint.y - previousTouchMidpoint.y) / camera.zoom;
+            needsRedraw = true;
+                }
+
+                previousPinchDistance = distance;
+                previousTouchMidpoint = midpoint;
+                multiTouchActive = true;
+
+                // Disable the one-finger mouse gesture while pinching.
+                // Also cancel any pending tap so a pinch cannot expand a node.
+                pressedNode = {};
+                draggingCanvas = false;
+                draggingRepository = false;
+                previousLeftButtonHeld = false;
+                SetMousePosition((int)midpoint.x, (int)midpoint.y);
+                EM_ASM({
+                    window.__graphButtons = 0;
+                    window.__graphPressed = 0;
+                    window.__graphReleased = 0;
+                });
+                return EM_TRUE;
+        }
+
+        if (event->numTouches == 1 && !multiTouchActive) {
+            const auto& touch = event->touches[0];
+            SetMousePosition((int)touch.targetX, (int)touch.targetY);
+            if (eventType == EMSCRIPTEN_EVENT_TOUCHSTART) {
+                EM_ASM({ window.__graphButtons = 1; window.__graphPressed |= 1; });
+            }
+            return EM_TRUE;
+        }
+        }
+
+        if (eventType == EMSCRIPTEN_EVENT_TOUCHEND ||
+            eventType == EMSCRIPTEN_EVENT_TOUCHCANCEL) {
+            // Do not use event->numTouches here to decide whether a finger is
+            // still down. Depending on the browser/Emscripten event, TOUCHEND
+            // can still report the finger that has just ended. Treating that as
+            // an active one-finger gesture leaves multiTouchActive stuck true,
+            // which prevents every later tap/drag from starting.
+            // Preserve the pending press edge on TOUCHEND and queue a release
+            // edge. A quick tap can begin and end between two rendered frames.
+            if (eventType == EMSCRIPTEN_EVENT_TOUCHCANCEL) {
+                EM_ASM({
+                    window.__graphButtons = 0;
+                    window.__graphPressed = 0;
+                    window.__graphReleased = 0;
+                });
+            } else {
+                EM_ASM({
+                    window.__graphButtons = 0;
+                    window.__graphReleased |= 1;
+                });
+            }
+            multiTouchActive = false;
+            previousPinchDistance = 0.0f;
+            previousTouchMidpoint = {0, 0};
+
+            // A cancelled gesture must not be interpreted as a click on the
+            // next frame. A normal TOUCHEND deliberately keeps pressedNode and
+            // previousLeftButtonHeld intact so UpdateCamera can process the
+            // ordinary release/click transition.
+            if (eventType == EMSCRIPTEN_EVENT_TOUCHCANCEL) {
+                pressedNode = {};
+                draggingCanvas = false;
+                draggingRepository = false;
+                previousLeftButtonHeld = false;
+            }
+            return EM_TRUE;
+            }
+
+            return EM_FALSE;
+}
 
 void SetupPointerTracking()
 {
@@ -867,6 +975,7 @@ void SetupPointerTracking()
 
         window.__graphButtons = 0;
         window.__graphPressed = 0;
+        window.__graphReleased = 0;
 
         const LEFT = 1;
         const MIDDLE = 4;
@@ -909,35 +1018,38 @@ void SetupPointerTracking()
 
         window.addEventListener("mouseup", (e) => {
             window.__graphButtons = e.buttons & PAN_MASK;
+            if (e.button === 0) window.__graphReleased |= LEFT;
+            else if (e.button === 1) window.__graphReleased |= MIDDLE;
         }, true);
 
-        window.addEventListener("mousemove", (e) => {
-            window.__graphButtons = e.buttons & PAN_MASK;
-        }, true);
+            window.addEventListener("mousemove", (e) => {
+                window.__graphButtons = e.buttons & PAN_MASK;
+            }, true);
 
-        const clearInput = () => {
-            window.__graphButtons = 0;
-            window.__graphPressed = 0;
-        };
+            const clearInput = () => {
+                window.__graphButtons = 0;
+                window.__graphPressed = 0;
+                window.__graphReleased = 0;
+            };
 
-        window.addEventListener("blur", clearInput);
-        window.addEventListener("pagehide", clearInput);
+            window.addEventListener("blur", clearInput);
+            window.addEventListener("pagehide", clearInput);
 
-        document.addEventListener("visibilitychange", () => {
-            if (document.hidden)
-                clearInput();
-        });
+            document.addEventListener("visibilitychange", () => {
+                if (document.hidden)
+                    clearInput();
+            });
 
-        canvas.addEventListener("auxclick", (e) => {
-            if (e.button === 1)
+            canvas.addEventListener("auxclick", (e) => {
+                if (e.button === 1)
+                    e.preventDefault();
+            });
+
+            canvas.addEventListener("contextmenu", (e) => {
                 e.preventDefault();
-        });
+            });
 
-        canvas.addEventListener("contextmenu", (e) => {
-            e.preventDefault();
-        });
-
-        canvas.style.touchAction = "none";
+            canvas.style.touchAction = "none";
     });
 }
 
@@ -955,15 +1067,20 @@ BrowserMouseInput ReadBrowserMouseInput()
         const pressed =
         (window.__graphPressed || 0) & 7;
 
-        window.__graphPressed = 0;
+        const released =
+        (window.__graphReleased || 0) & 7;
 
-        return buttons | (pressed << 8);
+        window.__graphPressed = 0;
+        window.__graphReleased = 0;
+
+        return buttons | (pressed << 8) | (released << 16);
     });
 
     BrowserMouseInput input;
 
     input.buttons = packed & 7;
     input.pressed = (packed >> 8) & 7;
+    input.released = (packed >> 16) & 7;
 
     return input;
 }
@@ -1043,6 +1160,7 @@ void UpdateCamera()
     const bool middlePressed = (input.pressed & MIDDLE_BUTTON_MASK) != 0;
     const bool leftHeld = (input.buttons & LEFT_BUTTON_MASK) != 0;
     const bool middleHeld = (input.buttons & MIDDLE_BUTTON_MASK) != 0;
+    const bool leftReleased = (input.released & LEFT_BUTTON_MASK) != 0;
     const bool panButtonHeld = leftHeld || middleHeld;
     const Vector2 mouseWorld = GetScreenToWorld2D(mouse, camera);
 
@@ -1117,7 +1235,7 @@ void UpdateCamera()
         if (!panButtonHeld) draggingCanvas = false;
     }
 
-    if (previousLeftButtonHeld && !leftHeld && pressedNode.IsValid()) {
+    if (((previousLeftButtonHeld && !leftHeld) || leftReleased) && pressedNode.IsValid()) {
         NodeHandle released = GetNodeAtPosition(GetScreenToWorld2D(mouse, camera));
         if (!nodePressMoved && released == pressedNode) {
             RepositoryInstance& repo = *repositories[pressedNode.repositoryIndex];
@@ -1597,12 +1715,15 @@ void UpdateDrawFrame()
         RAYWHITE
     );
 
+    const bool compactViewport = GetScreenWidth() < 700;
     DrawScreenText(
-        "Scroll: Zoom | Drag empty space: Pan | Click directory: Expand/Collapse",
+        compactViewport
+        ? "1 finger: drag / tap | 2 fingers: pan + zoom"
+        : "Scroll: Zoom | Drag empty space: Pan | Click directory: Expand/Collapse",
         { 20, 45 },
-        400,
-        16,
-        GRAY
+        compactViewport ? GetScreenWidth() - 40.0f : 600.0f,
+                   compactViewport ? 14 : 16,
+                   GRAY
     );
 
     char zoomText[64];
@@ -1650,6 +1771,37 @@ int main()
     InitializeGraph();
 
     SetupPointerTracking();
+
+    // One finger: tap, drag a node, or pan the canvas.
+    // Two fingers: pan and pinch-to-zoom.
+    emscripten_set_touchstart_callback("#canvas", nullptr, EM_FALSE, OnBrowserTouch);
+    emscripten_set_touchmove_callback("#canvas", nullptr, EM_FALSE, OnBrowserTouch);
+    emscripten_set_touchend_callback("#canvas", nullptr, EM_FALSE, OnBrowserTouch);
+    emscripten_set_touchcancel_callback("#canvas", nullptr, EM_FALSE, OnBrowserTouch);
+
+    EM_ASM({
+        const canvas = document.getElementById("canvas");
+        if (canvas) {
+            canvas.style.touchAction = "none";
+            canvas.style.width = "100vw";
+            canvas.style.height = "100vh";
+            canvas.style.display = "block";
+        }
+        document.documentElement.style.width = "100%";
+        document.documentElement.style.height = "100%";
+        document.body.style.margin = "0";
+        document.body.style.width = "100%";
+        document.body.style.height = "100%";
+        document.body.style.overflow = "hidden";
+
+        let viewport = document.querySelector('meta[name="viewport"]');
+        if (!viewport) {
+            viewport = document.createElement("meta");
+            viewport.name = "viewport";
+            document.head.appendChild(viewport);
+        }
+        viewport.content = "width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover";
+    });
 
     camera.target = { 0, 0 };
 
