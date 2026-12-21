@@ -162,7 +162,7 @@ Vector2 GetCurrentNodePosition(const RepositoryInstance& repo, NodeId id)
 // preserving the radial layout as its resting configuration. Parent motion
 // propagates through the hierarchy, while neighbouring siblings gently repel
 // one another when their temporary displacement brings them too close.
-bool UpdateRepositoryPhysics(RepositoryInstance& repo, float deltaTime)
+bool UpdateRepositoryPhysics(RepositoryInstance& repo, float deltaTime, NodeId activelyDraggedNodeId = 0)
 {
     constexpr float BASE_STIFFNESS = 34.0f;
     constexpr float BASE_DAMPING = 6.2f;
@@ -189,6 +189,13 @@ bool UpdateRepositoryPhysics(RepositoryInstance& repo, float deltaTime)
             const GraphNode* node = repo.graph.GetNode(id);
             if (!layout || !layout->visible || !node) continue;
 
+            // The selected node is the drag anchor. Keep its physics offset
+            // fixed while the repository origin tracks the pointer.
+            if (id == activelyDraggedNodeId) {
+                forces[id] = {0.0f, 0.0f};
+                continue;
+            }
+
             Vector2 parentOffset{0.0f, 0.0f};
             Vector2 parentVelocity{0.0f, 0.0f};
             auto parentState = repo.physics.find(node->parentId);
@@ -209,6 +216,55 @@ bool UpdateRepositoryPhysics(RepositoryInstance& repo, float deltaTime)
                 -stiffness * state.offset.y + parentInfluence * (parentOffset.y - state.offset.y)
                 + parentInfluence * 0.22f * parentVelocity.y
             };
+        }
+
+        // Let motion travel upward as well as downward through the tree.
+        // A child that is displaced by a drag gently pulls its parent after it;
+        // that parent then influences its own parent on later frames. This is
+        // what creates the delayed, cascading response through the hierarchy.
+        constexpr float CHILD_TO_PARENT_COUPLING = 7.0f;
+        struct ChildMotionAggregate {
+            Vector2 offsetSum{0.0f, 0.0f};
+            Vector2 velocitySum{0.0f, 0.0f};
+            int count = 0;
+        };
+        std::unordered_map<NodeId, ChildMotionAggregate> childMotion;
+        childMotion.reserve(repo.physics.size());
+        for (const auto& [childId, childState] : repo.physics) {
+            const GraphNode* child = repo.graph.GetNode(childId);
+            const NodeLayout* childLayout = repo.layout.GetLayout(childId);
+            if (!child || childId == activelyDraggedNodeId || child->parentId == 0 ||
+                !childLayout || !childLayout->visible) continue;
+            const float motionSq = childState.offset.x * childState.offset.x +
+            childState.offset.y * childState.offset.y +
+            childState.velocity.x * childState.velocity.x +
+            childState.velocity.y * childState.velocity.y;
+            if (motionSq < 0.000001f) continue;
+            ChildMotionAggregate& aggregate = childMotion[child->parentId];
+            aggregate.offsetSum.x += childState.offset.x;
+            aggregate.offsetSum.y += childState.offset.y;
+            aggregate.velocitySum.x += childState.velocity.x;
+            aggregate.velocitySum.y += childState.velocity.y;
+            ++aggregate.count;
+        }
+        for (const auto& [parentId, aggregate] : childMotion) {
+            auto parentState = repo.physics.find(parentId);
+            if (parentState == repo.physics.end() || aggregate.count == 0) continue;
+            const float inverseCount = 1.0f / static_cast<float>(aggregate.count);
+            const Vector2 averageChildOffset{
+                aggregate.offsetSum.x * inverseCount,
+                aggregate.offsetSum.y * inverseCount
+            };
+            const Vector2 averageChildVelocity{
+                aggregate.velocitySum.x * inverseCount,
+                aggregate.velocitySum.y * inverseCount
+            };
+            forces[parentId].x += CHILD_TO_PARENT_COUPLING *
+                (averageChildOffset.x - parentState->second.offset.x) +
+                CHILD_TO_PARENT_COUPLING * 0.16f * averageChildVelocity.x;
+            forces[parentId].y += CHILD_TO_PARENT_COUPLING *
+                (averageChildOffset.y - parentState->second.offset.y) +
+                CHILD_TO_PARENT_COUPLING * 0.16f * averageChildVelocity.y;
         }
 
         // Apply gentle repulsion between adjacent siblings only. Their radial
@@ -256,6 +312,11 @@ bool UpdateRepositoryPhysics(RepositoryInstance& repo, float deltaTime)
         }
 
         for (auto& [id, state] : repo.physics) {
+            if (id == activelyDraggedNodeId) {
+                state.offset = {0.0f, 0.0f};
+                state.velocity = {0.0f, 0.0f};
+                continue;
+            }
             if (forces.find(id) == forces.end()) continue;
             const Vector2 force = forces[id];
             const NodeLayout* nodeLayout = repo.layout.GetLayout(id);
@@ -295,29 +356,39 @@ void ApplyRepositoryDragDisplacement(RepositoryInstance& repo, Vector2 displacem
 {
     if (displacement.x == 0.0f && displacement.y == 0.0f) return;
 
-    // The repository origin moves with the dragged node. Other nodes receive
-    // a small counter-offset, so they follow immediately but trail slightly
-    // before the spring pulls them back into their radial arrangement. This
-    // includes the root node; the dragged node itself remains the anchor.
-    const float movement = std::sqrt(displacement.x * displacement.x + displacement.y * displacement.y);
-    const Vector2 perpendicular = movement > 0.001f
-    ? Vector2{-displacement.y / movement, displacement.x / movement}
-    : Vector2{0.0f, 0.0f};
+    const GraphNode* draggedNode = repo.graph.GetNode(draggedNodeId);
+    if (!draggedNode) return;
 
-    for (const auto& [id, nodeLayout] : repo.layout.GetLayouts()) {
-        if (!nodeLayout.visible || id == draggedNodeId) continue;
+    // Keep an explicit zero-offset physics entry for the dragged anchor. Its
+    // descendants can then read it as their moving parent during propagation.
+    repo.physics.try_emplace(draggedNodeId);
+
+    // The repository origin moves with the dragged node. Counter-offset every
+    // other visible node so they do not all move immediately with the origin.
+    // Their offsets are then relaxed by the parent/child spring system, which
+    // creates the actual travelling wave through the hierarchy.
+    for (const auto& [id, layout] : repo.layout.GetLayouts()) {
+        if (!layout.visible || id == draggedNodeId) continue;
+
         NodePhysicsState& state = repo.physics[id];
-        constexpr float FOLLOW_LAG = 0.30f;
-        state.offset.x -= displacement.x * FOLLOW_LAG;
-        state.offset.y -= displacement.y * FOLLOW_LAG;
-
-        const float depth = static_cast<float>(nodeLayout.depth);
-        const float depthFactor = 1.0f + std::min(depth, 5.0f) * 0.12f;
-        const float sideImpulse = std::min(movement * 0.30f, 26.0f) * depthFactor;
-        const float sign = (id % 2 == 0) ? 1.0f : -1.0f;
-        state.velocity.x += perpendicular.x * sideImpulse * sign;
-        state.velocity.y += perpendicular.y * sideImpulse * sign;
+        state.offset.x -= displacement.x;
+        state.offset.y -= displacement.y;
     }
+
+    // The dragged node's immediate parent is the first node in the chain to
+    // follow. It receives only part of the counter-offset, so its net movement
+    // is a fraction of the dragged node's movement. Its own parent follows it
+    // through child-to-parent coupling on subsequent physics updates.
+    constexpr float PARENT_FOLLOW = 0.42f;
+    if (draggedNode->parentId != 0) {
+        NodePhysicsState& parentState = repo.physics[draggedNode->parentId];
+        parentState.offset.x += displacement.x * PARENT_FOLLOW;
+        parentState.offset.y += displacement.y * PARENT_FOLLOW;
+    }
+
+    // When the root is dragged there is no parent to start the upward chain.
+    // Its children are left counter-offset and naturally follow the root via
+    // the existing parent-to-child spring coupling.
     repo.physicsActive = !repo.physics.empty();
 }
 
@@ -1210,10 +1281,9 @@ void UpdateCamera()
         RepositoryInstance& repo = *repositories[pressedNode.repositoryIndex];
         const NodeLayout* draggedLayout = repo.layout.GetLayout(pressedNode.nodeId);
         if (draggedLayout) {
-            // Move the whole repository by the amount needed to keep the
-            // selected node under the pointer. The selected node can be the
-            // root, a directory, or a file. Every other visible node (root
-            // included) follows with a subtle spring-like lag.
+            // Move the repository origin to keep the selected node under the
+            // pointer. Other nodes are counter-offset and then follow through
+            // the hierarchy spring system, one connected level at a time.
             const Vector2 anchorLocal = GetCurrentNodePosition(repo, pressedNode.nodeId);
             repo.dragTargetOrigin = {
                 mouseWorld.x - repositoryDragOffset.x - anchorLocal.x,
@@ -1679,7 +1749,9 @@ void UpdateDrawFrame()
         animationActive = UpdateRepositoryDragSpring(
             *repo, deltaTime, isDraggedRepository,
             isDraggedRepository ? pressedNode.nodeId : NodeId{}) || animationActive;
-            animationActive = UpdateRepositoryPhysics(*repo, deltaTime) || animationActive;
+            animationActive = UpdateRepositoryPhysics(
+                *repo, deltaTime,
+                isDraggedRepository ? pressedNode.nodeId : NodeId{}) || animationActive;
     }
     if (animationActive) needsRedraw = true;
 
