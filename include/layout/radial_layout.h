@@ -3,7 +3,6 @@
 
 #include "graph/graph.h"
 #include "layout/node_layout.h"
-#include "layout/angular_allocator.h"
 
 #include <unordered_map>
 
@@ -25,17 +24,8 @@ class RadialLayout {
 private:
     RadialLayoutConfig config;
 
-    AngularAllocator angularAllocator;
-
     std::unordered_map<NodeId, NodeLayout> layouts;
 
-    void PositionChildren(
-        const Graph& graph,
-        NodeId parentId,
-        float angleStart,
-        float angleEnd,
-        int depth
-    );
 
 public:
     explicit RadialLayout(
