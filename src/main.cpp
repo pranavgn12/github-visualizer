@@ -118,8 +118,13 @@ std::vector<std::string> repositoryOwners;
 std::vector<std::string> repositoryNames;
 int selectedRepositoryIndex = 0;
 
+// This public repository is loaded automatically when the visualizer starts.
+// It is also the fallback when the Add Repository URL field is submitted empty.
+constexpr const char* DEFAULT_GITHUB_REPOSITORY_URL =
+    "https://github.com/pranavgn12/github-visualizer";
+
 enum class RepositoryPopup { None, Add, List, ConfirmRemove };
-RepositoryPopup repositoryPopup = RepositoryPopup::Add; // Ask for a URL on startup.
+RepositoryPopup repositoryPopup = RepositoryPopup::Add; // Shows the initial loading state.
 std::string repositoryUrlInput;
 std::string repositoryInputError;
 bool repositoryFetchInProgress = false;
@@ -151,6 +156,9 @@ void InitializeGraph()
     selectedRepositoryIndex = -1;
     repositoryFetchInProgress = false;
     repositoryInputError.clear();
+    // Show the default URL in the startup dialog while it is being preloaded.
+    repositoryUrlInput = DEFAULT_GITHUB_REPOSITORY_URL;
+    repositoryPopup = RepositoryPopup::Add;
 }
 
 // Ease-out cubic: fast at the beginning, gradually slowing near the target.
@@ -2701,6 +2709,10 @@ EMSCRIPTEN_KEEPALIVE void OnGitHubFetchSucceeded(int requestId,
 void StartGitHubRepositoryFetch() {
     if (repositoryFetchInProgress) return;
 
+    // An empty or whitespace-only URL means "load the default repository".
+    if (repositoryUrlInput.find_first_not_of(" \t\r\n") == std::string::npos)
+        repositoryUrlInput = DEFAULT_GITHUB_REPOSITORY_URL;
+
     std::string owner, name;
     if (!ParseGitHubRepositoryUrl(repositoryUrlInput, owner, name)) {
         repositoryInputError = "Enter a valid github.com/owner/repository URL.";
@@ -2713,7 +2725,15 @@ void StartGitHubRepositoryFetch() {
     for (std::size_t i = 0; i < repositoryNames.size(); ++i) {
         if (LowerAscii(repositoryOwners[i]) == normalizedOwner &&
             LowerAscii(repositoryNames[i]) == normalizedName) {
-            repositoryInputError = "This repository is already loaded.";
+            // If the fallback repository is already loaded, simply focus it
+            // instead of showing a duplicate-repository error.
+            selectedRepositoryIndex = static_cast<int>(i);
+            camera.target = repositories[i]->origin;
+            autoCameraPanActive = false;
+            autoCameraZoomActive = false;
+            repositoryUrlInput.clear();
+            repositoryInputError.clear();
+            repositoryPopup = RepositoryPopup::None;
             needsRedraw = true;
             return;
         }
@@ -3264,6 +3284,11 @@ int main()
 
     camera.rotation = 0.0f;
     camera.zoom = 0.55f;
+
+    // Preload the configured default repository on every fresh app start.
+    // The startup Add popup remains visible as a loading/error dialog until
+    // the repository is successfully added.
+    StartGitHubRepositoryFetch();
 
     emscripten_set_resize_callback(
         EMSCRIPTEN_EVENT_TARGET_WINDOW,

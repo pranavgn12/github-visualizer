@@ -27,10 +27,14 @@ Run `./build.sh` with Emscripten and the bundled raylib WebAssembly library avai
 
 ## Loading a GitHub repository
 
-When the app starts, paste a GitHub repository URL into the Add Repository
-popup. The visualizer currently loads public repositories without requiring a
-GitHub login. It reads the repository's default branch and fetches its Git tree
-through the GitHub REST API, then creates the graph locally in WebAssembly.
+When the app starts, it automatically preloads
+`https://github.com/pranavgn12/github-visualizer` as the default repository.
+The Add Repository popup shows that URL while it is loading. When adding another
+repository, entering a public GitHub URL loads that repository; leaving the URL
+field empty loads the default repository. The visualizer loads public
+repositories without requiring a GitHub login. It reads the repository's
+default branch and fetches its Git tree through the GitHub REST API, then
+creates the graph locally in WebAssembly.
 
 - Repository metadata: `GET /repos/{owner}/{repo}`
 - File tree: `GET /repos/{owner}/{repo}/git/trees/{branch}?recursive=1`
