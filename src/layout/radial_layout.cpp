@@ -104,26 +104,31 @@ struct ChildSpec {
     float height = 0.0f;
     float boundRadius = 0.0f;
     float halfAngle = 0.0f;
-    // Angular half-width reserved for this node and its expanded descendants.
-    // This makes ancestor-ring packing aware of the footprint of whole branches.
+    float subtreeHalfAngle = 0.0f;
+
+    // The subtree footprint is used to decide whether this directory itself
+    // should move outward. Descendants do not reserve angular space on this
+    // ring; they are packed together on their own ring in the next pass.
     float subtreeHalfArc = 0.0f;
-    float subtreeHalfAngle = 0.0f; // converted at the current ring radius
+    bool hasExpandedSubtree = false;
+
+    // Per-node radial placement. Collapsed nodes use baseRadius. Expanded
+    // branch roots may use a longer, but strictly bounded, incoming edge.
+    float baseRadius = 0.0f;
+    float layoutRadius = 0.0f;
     float localOffset = 0.0f;
 };
 
 struct ExpandedParent {
     NodeId id = 0;
+    LayoutPoint center;
+    float radialDistance = 0.0f;
+    float boundRadius = 0.0f;
     float targetCenterAngle = 0.0f;
     std::vector<ChildSpec> children;
     float leftExtent = 0.0f;
     float rightExtent = 0.0f;
     float packedCenterAngle = 0.0f;
-};
-
-struct RingObstacle {
-    NodeId id = 0;
-    LayoutPoint center;
-    float boundRadius = 0.0f;
 };
 
 struct ChildPlacement {
@@ -133,7 +138,11 @@ struct ChildPlacement {
     float height = 0.0f;
     float boundRadius = 0.0f;
     float baseAngle = 0.0f;
+    float minimumRadius = 0.0f;
     float baseRadius = 0.0f;
+    float defaultEdgeLength = 0.0f;
+    float maxEdgeLength = 0.0f;
+    bool hasExpandedSubtree = false;
     float angle = 0.0f;
     float radius = 0.0f;
     LayoutPoint center;
@@ -156,7 +165,10 @@ float EstimateSubtreeHalfArc(
     float width = 0.0f;
     float height = 0.0f;
     GetNodeDimensions(*node, config, width, height);
-    const float radius = std::max(80.0f, config.ringSpacing * static_cast<float>(std::max(1, depth)));
+    const float radius = std::max(
+        config.minimumRingRadius,
+        config.ringSpacing * static_cast<float>(std::max(1, depth))
+    );
     const float ownHalfArc = HalfAngularExtent(
         GetNodeBoundRadius(*node, width, height), radius
     ) * radius;
@@ -167,7 +179,8 @@ float EstimateSubtreeHalfArc(
     }
 
     const float childRingRadius = std::max(
-        80.0f, config.ringSpacing * static_cast<float>(std::max(1, depth + 1))
+        config.minimumRingRadius,
+        config.ringSpacing * static_cast<float>(std::max(1, depth + 1))
     );
     // Recursive estimates are expressed as arc lengths on the child's ring.
     // Convert them back to this node's ring before combining sibling branches;
@@ -195,36 +208,124 @@ float EstimateSubtreeHalfArc(
     return result;
 }
 
+float MaximumRadiusOnRay(LayoutPoint parentCenter, float angle, float maxDistance) {
+    if (maxDistance <= 0.0f) return 0.0f;
+
+    const float ux = std::cos(angle);
+    const float uy = std::sin(angle);
+    const float projection = parentCenter.x * ux + parentCenter.y * uy;
+    const float parentSquared = parentCenter.x * parentCenter.x +
+        parentCenter.y * parentCenter.y;
+    const float discriminant = projection * projection -
+        (parentSquared - maxDistance * maxDistance);
+
+    if (discriminant < 0.0f) return 0.0f;
+    return std::max(0.0f, projection + std::sqrt(discriminant));
+}
+
 float CalculateRequiredGroupAngle(ExpandedParent& group,
                                   float ringRadius,
                                   float nodeClearance,
-                                  float groupClearance) {
+                                  float groupClearance,
+                                  const RadialLayoutConfig& config) {
     if (group.children.empty()) {
         group.leftExtent = group.rightExtent = 0.0f;
         return 0.0f;
     }
 
-    const float gapAngle = 2.0f * std::asin(std::clamp(
-        groupClearance / (2.0f * ringRadius), 0.0f, 0.995f
-    ));
-    for (ChildSpec& child : group.children) {
-        child.halfAngle = HalfAngularExtent(child.boundRadius, ringRadius);
-        const float subtreeAngle = std::asin(std::clamp(
-            child.subtreeHalfArc / std::max(ringRadius, Epsilon), 0.0f, 0.995f
-        ));
-        child.subtreeHalfAngle = std::max(subtreeAngle, child.halfAngle);
-    }
+    const float stretchRatio = std::max(1.0f, config.maxBranchEdgeStretchRatio);
+    const float targetHalfAngle = std::clamp(
+        config.targetBranchSubtreeHalfAngle, 0.20f, 1.10f
+    );
+    const float targetSin = std::max(std::sin(targetHalfAngle), 0.10f);
 
-    group.children.front().localOffset = 0.0f;
-    for (std::size_t i = 1; i < group.children.size(); ++i) {
-        const ChildSpec& previous = group.children[i - 1];
-        ChildSpec& current = group.children[i];
-        const float physicalGap = RequiredPairAngle(
-            previous.boundRadius, current.boundRadius, nodeClearance, ringRadius
-        );
-        const float branchGap = previous.subtreeHalfAngle +
-            current.subtreeHalfAngle + gapAngle;
-        current.localOffset = previous.localOffset + std::max(physicalGap, branchGap);
+    // Iterate because moving an expanded child outward changes its own angular
+    // footprint, which in turn changes the offset needed between its siblings.
+    // IMPORTANT: rebuild offsets from zero on every pass. The previous version
+    // reused the offsets from the preceding pass and added the same sibling gaps
+    // again, multiplying the branch span on each iteration. That made a modest
+    // six-child branch fan across most of the circle and scattered descendants
+    // into unrelated branches.
+    for (int pass = 0; pass < 3; ++pass) {
+        for (ChildSpec& child : group.children) {
+            child.baseRadius = std::max(
+                ringRadius,
+                group.radialDistance + group.boundRadius + child.boundRadius + nodeClearance
+            );
+
+            const float childAngle = group.targetCenterAngle + child.localOffset;
+            const float defaultEdgeLength = Distance(
+                group.center, PolarPoint(child.baseRadius, childAngle)
+            );
+
+            child.layoutRadius = child.baseRadius;
+            if (child.hasExpandedSubtree) {
+                const float edgeLimit = defaultEdgeLength * stretchRatio;
+                const float maximumRadius = MaximumRadiusOnRay(
+                    group.center, childAngle, edgeLimit
+                );
+                const float requiredRadius = child.subtreeHalfArc / targetSin;
+                if (maximumRadius >= child.baseRadius) {
+                    child.layoutRadius = std::clamp(
+                        std::max(child.baseRadius, requiredRadius),
+                        child.baseRadius,
+                        maximumRadius
+                    );
+                }
+            }
+
+            child.halfAngle = HalfAngularExtent(
+                child.boundRadius, std::max(child.layoutRadius, Epsilon)
+            );
+            // An expanded directory reserves a little angular room for its
+            // complete descendant fan on this ring. Without this reservation,
+            // an adjacent sibling (for example src/main.js beside
+            // src/navigation/) can sit directly in the outgoing edge corridor
+            // of the expanded branch. The multiplier compensates for the
+            // conservative nominal-depth arc estimate and keeps the reserve
+            // modest; the actual descendants are still packed on their ring.
+            child.subtreeHalfAngle = child.halfAngle;
+            if (child.hasExpandedSubtree) {
+                const float estimatedHalfAngle = std::atan2(
+                    child.subtreeHalfArc * 1.25f,
+                    std::max(child.layoutRadius, Epsilon)
+                );
+                child.subtreeHalfAngle = std::max(
+                    child.halfAngle, estimatedHalfAngle
+                );
+            }
+        }
+
+        // Reserve the estimated subtree envelope around expanded child nodes,
+        // so an adjacent collapsed sibling cannot occupy the outgoing branch
+        // corridor. The descendants themselves are still positioned on their
+        // own ring in the next breadth-first pass.
+        // Rebuild offsets from zero rather than accumulating them from the
+        // previous pass. The radii above intentionally used the previous
+        // pass's angles so expanded-node edge limits can converge with their
+        // final fan positions.
+        for (ChildSpec& child : group.children)
+            child.localOffset = 0.0f;
+        for (std::size_t i = 1; i < group.children.size(); ++i) {
+            const ChildSpec& previous = group.children[i - 1];
+            ChildSpec& current = group.children[i];
+            const float conservativeRadius = std::max(
+                Epsilon, std::min(previous.layoutRadius, current.layoutRadius)
+            );
+            const float physicalGap = RequiredPairAngle(
+                previous.boundRadius,
+                current.boundRadius,
+                nodeClearance,
+                conservativeRadius
+            );
+            const float extraGapAngle = 2.0f * std::asin(std::clamp(
+                groupClearance / (2.0f * conservativeRadius), 0.0f, 0.995f
+            ));
+            current.localOffset = previous.localOffset + std::max(
+                physicalGap,
+                previous.subtreeHalfAngle + current.subtreeHalfAngle + extraGapAngle
+            );
+        }
     }
 
     const float centreSpread = group.children.back().localOffset;
@@ -240,21 +341,139 @@ float CalculateRequiredGroupAngle(ExpandedParent& group,
     return group.leftExtent + group.rightExtent;
 }
 
+float CalculateGroupBoundaryGap(const ExpandedParent& first,
+                                const ExpandedParent& second,
+                                float groupClearance) {
+    if (first.children.empty() || second.children.empty()) return 0.0f;
+    const ChildSpec& firstEdge = first.children.back();
+    const ChildSpec& secondEdge = second.children.front();
+    const float conservativeRadius = std::max(
+        Epsilon, std::min(firstEdge.layoutRadius, secondEdge.layoutRadius)
+    );
+    return 2.0f * std::asin(std::clamp(
+        groupClearance / (2.0f * conservativeRadius), 0.0f, 0.995f
+    ));
+}
+
 float CalculateTotalRequiredAngle(std::vector<ExpandedParent>& groups,
                                   float ringRadius,
                                   float nodeClearance,
-                                  float groupClearance) {
+                                  float groupClearance,
+                                  const RadialLayoutConfig& config) {
     float total = 0.0f;
-    for (ExpandedParent& group : groups)
-        total += CalculateRequiredGroupAngle(group, ringRadius, nodeClearance, groupClearance);
+    for (ExpandedParent& group : groups) {
+        total += CalculateRequiredGroupAngle(
+            group, ringRadius, nodeClearance, groupClearance, config
+        );
+    }
 
-    if (groups.size() > 1) {
-        const float groupGapAngle = 2.0f * std::asin(std::clamp(
-            groupClearance / (2.0f * ringRadius), 0.0f, 0.995f
-        ));
-        total += groupGapAngle * static_cast<float>(groups.size());
+    if (!groups.empty()) {
+        // Gaps are measured at the actual child-ring radius, not the small
+        // global search floor. Using ringRadius here (often 80) made a 28-unit
+        // clearance consume an enormous angle even when the children were 500+
+        // units from the origin. That unnecessarily fanned branches across the
+        // screen and was the source of the scattered layouts.
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            const std::size_t next = (i + 1) % groups.size();
+            total += CalculateGroupBoundaryGap(
+                groups[i], groups[next], groupClearance
+            );
+        }
     }
     return total;
+}
+
+struct GroupPackingResult {
+    std::vector<float> centers;
+    float maximumDeviation = 0.0f;
+    float weightedSquaredDeviation = 0.0f;
+};
+
+GroupPackingResult CalculatePackedGroupAngles(
+    const std::vector<ExpandedParent>& groups,
+    float groupClearance) {
+    GroupPackingResult result;
+    const std::size_t count = groups.size();
+    result.centers.resize(count, 0.0f);
+    if (count == 0) return result;
+    if (count == 1) {
+        result.centers[0] = NormalizeAngle(groups[0].targetCenterAngle);
+        return result;
+    }
+
+    std::vector<float> minimumGaps(count, 0.0f);
+    std::vector<float> naturalGaps(count, 0.0f);
+    float totalDeficit = 0.0f;
+    float totalSurplus = 0.0f;
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::size_t next = (i + 1) % count;
+        minimumGaps[i] = groups[i].rightExtent + groups[next].leftExtent +
+            CalculateGroupBoundaryGap(groups[i], groups[next], groupClearance);
+        naturalGaps[i] = NormalizeAngle(
+            groups[next].targetCenterAngle - groups[i].targetCenterAngle
+        );
+        if (naturalGaps[i] < minimumGaps[i])
+            totalDeficit += minimumGaps[i] - naturalGaps[i];
+        else
+            totalSurplus += naturalGaps[i] - minimumGaps[i];
+    }
+
+    // The caller grows the ring until the requested gaps fit. Keep this helper
+    // numerically stable if it is called at a radius that is still too small.
+    const float reduction = totalSurplus > Epsilon
+        ? std::clamp(totalDeficit / totalSurplus, 0.0f, 1.0f)
+        : 0.0f;
+
+    std::vector<float> actualGaps(count, 0.0f);
+    for (std::size_t i = 0; i < count; ++i) {
+        actualGaps[i] = naturalGaps[i] < minimumGaps[i]
+            ? minimumGaps[i]
+            : naturalGaps[i] - (naturalGaps[i] - minimumGaps[i]) * reduction;
+    }
+
+    float bestCost = std::numeric_limits<float>::infinity();
+    float bestMaximumDeviation = std::numeric_limits<float>::infinity();
+    std::vector<float> bestCenters(count, 0.0f);
+
+    // Try every circular anchor to avoid an arbitrary seam and select the
+    // arrangement that moves the parent-centered child groups the least.
+    for (std::size_t anchor = 0; anchor < count; ++anchor) {
+        std::vector<float> candidate(count, 0.0f);
+        candidate[anchor] = groups[anchor].targetCenterAngle;
+        for (std::size_t step = 1; step < count; ++step) {
+            const std::size_t previous = (anchor + step - 1) % count;
+            const std::size_t current = (anchor + step) % count;
+            candidate[current] = candidate[previous] + actualGaps[previous];
+        }
+
+        float cost = 0.0f;
+        float maximumDeviation = 0.0f;
+        for (std::size_t i = 0; i < count; ++i) {
+            const float deviation = WrapSignedAngle(
+                candidate[i] - groups[i].targetCenterAngle
+            );
+            const float absoluteDeviation = std::fabs(deviation);
+            const float weight = 1.0f + std::sqrt(
+                static_cast<float>(groups[i].children.size())
+            );
+            cost += deviation * deviation * weight;
+            maximumDeviation = std::max(maximumDeviation, absoluteDeviation);
+        }
+
+        if (cost < bestCost) {
+            bestCost = cost;
+            bestMaximumDeviation = maximumDeviation;
+            bestCenters = std::move(candidate);
+        }
+    }
+
+    result.centers.resize(count);
+    for (std::size_t i = 0; i < count; ++i)
+        result.centers[i] = NormalizeAngle(bestCenters[i]);
+    result.maximumDeviation = bestMaximumDeviation;
+    result.weightedSquaredDeviation = bestCost;
+    return result;
 }
 
 bool CirclesOverlap(LayoutPoint first,
@@ -435,59 +654,9 @@ void RadialLayout::Calculate(const Graph& graph) {
     rootLayout.visible = true;
     layouts[root->id] = rootLayout;
 
-    // Precompute a radial growth envelope from the currently expanded tree.
-    // Dense deep rings can therefore request extra room from their ancestors
-    // before positions are committed, instead of forcing the deepest edges to
-    // become excessively long or the edge router to create large bends.
-    std::vector<float> radialDemand(1, 0.0f);
-    std::vector<NodeId> demandParents{root->id};
-    int demandDepth = 1;
-    const float demandGap = std::max(0.0f, config.nodeClearance);
-    while (!demandParents.empty()) {
-        float occupiedCircumference = 0.0f;
-        std::vector<NodeId> nextDemandParents;
-
-        for (NodeId parentId : demandParents) {
-            const GraphNode* parent = graph.GetNode(parentId);
-            if (!parent || !parent->isExpanded) continue;
-
-            for (NodeId childId : parent->children) {
-                const GraphNode* child = graph.GetNode(childId);
-                if (!child) continue;
-
-                float width = 0.0f;
-                float height = 0.0f;
-                GetNodeDimensions(*child, config, width, height);
-                const float bound = GetNodeBoundRadius(*child, width, height);
-                occupiedCircumference += 2.0f * bound + demandGap;
-
-                if (child->IsDirectory() && child->isExpanded && !child->children.empty())
-                    nextDemandParents.push_back(childId);
-            }
-        }
-
-        if (occupiedCircumference > 0.0f) {
-            if (radialDemand.size() <= static_cast<std::size_t>(demandDepth))
-                radialDemand.resize(static_cast<std::size_t>(demandDepth) + 1, 0.0f);
-            // A small reserve accounts for angular packing inefficiency and
-            // keeps the final ring from sitting exactly at the collision limit.
-            radialDemand[demandDepth] = occupiedCircumference / TwoPi * 1.20f;
-        }
-
-        demandParents = std::move(nextDemandParents);
-        ++demandDepth;
-    }
-
-    // Propagate deep-ring demand outward. Each ancestor absorbs part of the
-    // required radial growth, producing longer, straighter parent-child edges
-    // over several generations instead of one abrupt jump near the leaves.
-    for (std::size_t d = radialDemand.size(); d-- > 2;) {
-        const float preferredRadialStep = std::max(48.0f, config.ringSpacing * 0.82f);
-        radialDemand[d - 1] = std::max(
-            radialDemand[d - 1], radialDemand[d] - preferredRadialStep
-        );
-    }
-
+    // Subtree footprints are used for local, branch-specific radial growth.
+    // We intentionally do not build a global radial-demand envelope: one
+    // expanded directory must not push every sibling onto a larger ring.
     // Compute branch footprints once for this expansion state. These values
     // let each ancestor reserve room for the full descendant branch, so sibling
     // subtrees on the same ring are arranged together instead of colliding later.
@@ -498,28 +667,13 @@ void RadialLayout::Calculate(const Graph& graph) {
     int depth = 1;
 
     while (!parents.empty()) {
-        // All visible nodes on the current parent ring are obstacles, including
-        // collapsed directories that are not participating as expanded parents.
-        std::vector<RingObstacle> previousRing;
-        previousRing.reserve(parents.size() * 2 + 1);
-        float maxParentRadius = 0.0f;
-        float maxParentBound = 0.0f;
-
-        for (const auto& [id, layout] : layouts) {
-            if (!layout.visible || layout.depth != depth - 1) continue;
-            const GraphNode* node = graph.GetNode(id);
-            if (!node) continue;
-            const float bound = GetNodeBoundRadius(*node, layout.width, layout.height);
-            previousRing.push_back({id, layout.center, bound});
-            maxParentRadius = std::max(maxParentRadius,
-                std::hypot(layout.center.x, layout.center.y));
-            maxParentBound = std::max(maxParentBound, bound);
-        }
+        // Every previously placed visible node is considered as an obstacle.
+        // Branch-specific radial growth means different depths can occupy
+        // overlapping radial bands, so restricting checks to depth-1 is unsafe.
 
         std::vector<ExpandedParent> groups;
         groups.reserve(parents.size());
         std::size_t totalChildren = 0;
-        float maxChildBound = 0.0f;
 
         for (NodeId parentId : parents) {
             const GraphNode* parent = graph.GetNode(parentId);
@@ -529,6 +683,13 @@ void RadialLayout::Calculate(const Graph& graph) {
 
             ExpandedParent group;
             group.id = parentId;
+            group.center = parentLayout->center;
+            group.radialDistance = std::hypot(
+                parentLayout->center.x, parentLayout->center.y
+            );
+            group.boundRadius = GetNodeBoundRadius(
+                *parent, parentLayout->width, parentLayout->height
+            );
             group.targetCenterAngle = (parentId == root->id)
                 ? 0.0f
                 : NormalizeAngle(std::atan2(parentLayout->center.y, parentLayout->center.x));
@@ -542,10 +703,14 @@ void RadialLayout::Calculate(const Graph& graph) {
                 spec.id = childId;
                 GetNodeDimensions(*child, config, spec.width, spec.height);
                 spec.boundRadius = GetNodeBoundRadius(*child, spec.width, spec.height);
-                spec.subtreeHalfArc = EstimateSubtreeHalfArc(
-                    graph, childId, depth, config, config.nodeClearance, subtreeHalfAngleMemo
-                );
-                maxChildBound = std::max(maxChildBound, spec.boundRadius);
+                spec.hasExpandedSubtree = child->IsDirectory() &&
+                    child->isExpanded && !child->children.empty();
+                spec.subtreeHalfArc = spec.hasExpandedSubtree
+                    ? EstimateSubtreeHalfArc(
+                        graph, childId, depth, config, config.nodeClearance,
+                        subtreeHalfAngleMemo
+                    )
+                    : 0.0f;
                 group.children.push_back(spec);
             }
 
@@ -562,30 +727,46 @@ void RadialLayout::Calculate(const Graph& graph) {
             return a.targetCenterAngle < b.targetCenterAngle;
         });
 
-        const float nodeGap = std::max(0.0f, config.nodeClearance);
+        // A small numerical guard avoids exact-tangent circles flickering into
+        // overlaps after float rounding and animation interpolation.
+        const float nodeGap = std::max(0.0f, config.nodeClearance) + 0.5f;
         const float groupGap = std::max(nodeGap, 28.0f);
-        const float minimumRadialClearance = maxParentBound + maxChildBound + nodeGap;
-        const float minimumChildRadius = maxParentRadius + minimumRadialClearance;
-        const float propagatedDemand = depth < static_cast<int>(radialDemand.size())
-            ? radialDemand[static_cast<std::size_t>(depth)]
-            : 0.0f;
-        float ringRadius = std::max({
-            config.ringSpacing * static_cast<float>(depth),
-            minimumChildRadius,
-            propagatedDemand
-        });
+
+        // Base rings remain compact and are sized from the visible nodes that
+        // actually occupy them. Each expanded child can independently move
+        // outward from its own parent; that local growth is handled per node.
+        // Start from a compact geometric floor rather than multiplying a
+        // fixed ringSpacing by depth. The actual radius is derived below from
+        // node dimensions, clearances and the number of visible children.
+        // Each parent-child pair also contributes its own minimum separation
+        // in CalculateRequiredGroupAngle, so deeper rings remain collision-safe.
+        float ringRadius = std::max(1.0f, config.minimumRingRadius);
 
         // Find the smallest ring radius that can contain every child group.
         // A binary search is more predictable than repeatedly inflating the ring.
         if (groups.size() > 1 || totalChildren > 1) {
+            const float maximumGroupShift = std::max(
+                0.0f, config.maxBranchGroupAngularShift
+            );
+            auto ringFits = [&](float candidateRadius) {
+                const float required = CalculateTotalRequiredAngle(
+                    groups, candidateRadius, nodeGap, groupGap, config
+                );
+                if (required > TwoPi) return false;
+                const GroupPackingResult packed = CalculatePackedGroupAngles(
+                    groups, groupGap
+                );
+                return packed.maximumDeviation <= maximumGroupShift + Epsilon;
+            };
+
             float high = ringRadius;
-            while (CalculateTotalRequiredAngle(groups, high, nodeGap, groupGap) > TwoPi && high < 1.0e7f)
-                high *= 1.25f;
+            while (!ringFits(high) && high < 1.0e7f)
+                high *= 1.20f;
 
             float low = ringRadius;
             for (int iteration = 0; iteration < 48; ++iteration) {
                 const float middle = 0.5f * (low + high);
-                if (CalculateTotalRequiredAngle(groups, middle, nodeGap, groupGap) > TwoPi)
+                if (!ringFits(middle))
                     low = middle;
                 else
                     high = middle;
@@ -594,47 +775,14 @@ void RadialLayout::Calculate(const Graph& graph) {
         }
 
         // Recalculate group extents at the final radius before packing them.
-        CalculateTotalRequiredAngle(groups, ringRadius, nodeGap, groupGap);
+        CalculateTotalRequiredAngle(groups, ringRadius, nodeGap, groupGap, config);
 
         const std::size_t groupCount = groups.size();
-        std::vector<float> minimumGaps(groupCount, 0.0f);
-        std::vector<float> naturalGaps(groupCount, 0.0f);
-        std::vector<float> gapWeights(groupCount, 0.0f);
-        float minimumGapTotal = 0.0f;
-
-        const float groupGapAngle = groupCount > 1
-            ? 2.0f * std::asin(std::clamp(groupGap / (2.0f * ringRadius), 0.0f, 0.995f))
-            : 0.0f;
-
-        for (std::size_t i = 0; i < groupCount; ++i) {
-            const std::size_t next = (i + 1) % groupCount;
-            minimumGaps[i] = groups[i].rightExtent + groups[next].leftExtent + groupGapAngle;
-            naturalGaps[i] = NormalizeAngle(
-                groups[next].targetCenterAngle - groups[i].targetCenterAngle
-            );
-            gapWeights[i] = std::max(0.0f, naturalGaps[i] - minimumGaps[i]);
-            minimumGapTotal += minimumGaps[i];
-        }
-
-        const float availableSlack = std::max(0.0f, TwoPi - minimumGapTotal);
-        float totalWeight = 0.0f;
-        for (float weight : gapWeights) totalWeight += weight;
-        if (totalWeight <= Epsilon) {
-            std::fill(gapWeights.begin(), gapWeights.end(), 1.0f);
-            totalWeight = static_cast<float>(groupCount);
-        }
-
-        std::vector<float> actualGaps(groupCount, 0.0f);
-        for (std::size_t i = 0; i < groupCount; ++i) {
-            actualGaps[i] = minimumGaps[i] + availableSlack * gapWeights[i] / totalWeight;
-        }
-
-        // Keep the original circular ordering. Only consume the free angular
-        // slack needed to separate groups, rather than spreading them uniformly.
-        groups.front().packedCenterAngle = groups.front().targetCenterAngle;
-        for (std::size_t i = 1; i < groupCount; ++i) {
-            groups[i].packedCenterAngle = groups[i - 1].packedCenterAngle + actualGaps[i - 1];
-        }
+        const GroupPackingResult packedGroups = CalculatePackedGroupAngles(
+            groups, groupGap
+        );
+        for (std::size_t i = 0; i < groupCount; ++i)
+            groups[i].packedCenterAngle = packedGroups.centers[i];
 
         std::vector<ChildPlacement> placements;
         placements.reserve(totalChildren);
@@ -653,10 +801,46 @@ void RadialLayout::Calculate(const Graph& graph) {
                 placement.height = child.height;
                 placement.boundRadius = child.boundRadius;
                 placement.baseAngle = NormalizeAngle(group.packedCenterAngle + child.localOffset);
-                placement.baseRadius = ringRadius;
+                placement.minimumRadius = child.baseRadius;
+                placement.baseRadius = child.layoutRadius;
+                placement.hasExpandedSubtree = child.hasExpandedSubtree;
                 placement.angle = placement.baseAngle;
-                placement.radius = ringRadius;
-                placement.center = PolarPoint(ringRadius, placement.baseAngle);
+                placement.radius = placement.baseRadius;
+                placement.center = PolarPoint(placement.baseRadius, placement.baseAngle);
+
+                const NodeLayout* parentLayout = GetLayout(group.id);
+                if (parentLayout) {
+                    const float baseEdgeLength = Distance(
+                        parentLayout->center,
+                        PolarPoint(child.baseRadius, placement.baseAngle)
+                    );
+                    placement.defaultEdgeLength = baseEdgeLength;
+                    placement.maxEdgeLength = child.hasExpandedSubtree
+                        ? baseEdgeLength * std::max(1.0f, config.maxBranchEdgeStretchRatio)
+                        : std::numeric_limits<float>::infinity();
+
+                    // Reapply the exact edge cap using the final, packed angle.
+                    // Group packing may rotate a branch slightly from its
+                    // original direction, changing the maximum radial reach.
+                    if (child.hasExpandedSubtree) {
+                        const float maximumRadius = MaximumRadiusOnRay(
+                            parentLayout->center,
+                            placement.baseAngle,
+                            placement.maxEdgeLength
+                        );
+                        if (maximumRadius >= placement.minimumRadius) {
+                            placement.baseRadius = std::clamp(
+                                placement.baseRadius,
+                                placement.minimumRadius,
+                                maximumRadius
+                            );
+                        } else {
+                            placement.baseRadius = placement.minimumRadius;
+                        }
+                        placement.radius = placement.baseRadius;
+                        placement.center = PolarPoint(placement.baseRadius, placement.baseAngle);
+                    }
+                }
                 placements.push_back(placement);
 
                 const GraphNode* childNode = graph.GetNode(child.id);
@@ -696,41 +880,27 @@ void RadialLayout::Calculate(const Graph& graph) {
             if (!parentLayout || !parentNode) continue;
 
             const LayoutPoint parentCenter = parentLayout->center;
-            const float parentRadius = std::hypot(parentCenter.x, parentCenter.y);
-            const float parentAngle = parentRadius > Epsilon
-                ? std::atan2(parentCenter.y, parentCenter.x)
-                : placement.baseAngle;
-            const float targetEdgeLength = std::max(
-                config.ringSpacing,
-                ringRadius - parentRadius
-            );
-            const float angularDifference = WrapSignedAngle(placement.baseAngle - parentAngle);
-
-            // Solve the circle-intersection equation for a radius that gives
-            // the preferred edge length while retaining the assigned angle.
-            float preferredRadius = ringRadius;
-            const float sine = std::sin(angularDifference);
-            const float discriminant = targetEdgeLength * targetEdgeLength -
-                parentRadius * parentRadius * sine * sine;
-            if (discriminant >= 0.0f && parentRadius > Epsilon) {
-                const float solved = parentRadius * std::cos(angularDifference) +
-                    std::sqrt(discriminant);
-                if (std::isfinite(solved)) preferredRadius = solved;
-            }
-            preferredRadius = std::clamp(
-                preferredRadius,
-                minimumChildRadius,
-                ringRadius + maxRadialAdjustment
-            );
+            const float targetEdgeLength = Distance(parentCenter, placement.center);
+            const float preferredRadius = placement.baseRadius;
 
             auto countEdgeHits = [&](LayoutPoint candidate,
                                      std::size_t peerLimit,
                                      bool useChosenPeers) {
                 int hits = 0;
-                for (const RingObstacle& obstacle : previousRing) {
-                    if (obstacle.id == placement.parentId) continue;
-                    if (SegmentHitsCircle(parentCenter, candidate, obstacle.center,
-                                          obstacle.boundRadius, config.edgeClearance)) {
+                // Any already placed visible node is an obstacle, not only
+                // the immediately preceding ring. Branch-specific radial
+                // growth means different depths can occupy overlapping radial
+                // bands, so checking just depth-1 misses real edge crossings.
+                for (const auto& [obstacleId, obstacleLayout] : layouts) {
+                    if (obstacleId == placement.parentId || !obstacleLayout.visible)
+                        continue;
+                    const GraphNode* obstacleNode = graph.GetNode(obstacleId);
+                    if (!obstacleNode) continue;
+                    const float obstacleRadius = GetNodeBoundRadius(
+                        *obstacleNode, obstacleLayout.width, obstacleLayout.height
+                    );
+                    if (SegmentHitsCircle(parentCenter, candidate, obstacleLayout.center,
+                                          obstacleRadius, config.edgeClearance)) {
                         ++hits;
                     }
                 }
@@ -751,10 +921,20 @@ void RadialLayout::Calculate(const Graph& graph) {
             auto overlapsAnyNode = [&](LayoutPoint candidate,
                                        std::size_t peerLimit,
                                        bool useChosenPeers) {
-                for (const RingObstacle& obstacle : previousRing) {
-                    if (obstacle.id == placement.parentId) continue;
+                // Compare against the complete visible ancestor scene. This
+                // is important when a branch edge is lengthened independently:
+                // a node can now collide with a grandparent ring, not just its
+                // direct parent's ring.
+                for (const auto& [obstacleId, obstacleLayout] : layouts) {
+                    if (obstacleId == placement.parentId || !obstacleLayout.visible)
+                        continue;
+                    const GraphNode* obstacleNode = graph.GetNode(obstacleId);
+                    if (!obstacleNode) continue;
+                    const float obstacleRadius = GetNodeBoundRadius(
+                        *obstacleNode, obstacleLayout.width, obstacleLayout.height
+                    );
                     if (CirclesOverlap(candidate, placement.boundRadius,
-                                       obstacle.center, obstacle.boundRadius, nodeGap)) {
+                                       obstacleLayout.center, obstacleRadius, nodeGap)) {
                         return true;
                     }
                 }
@@ -784,9 +964,17 @@ void RadialLayout::Calculate(const Graph& graph) {
             auto evaluateCandidate = [&](float angle, float radius) {
                 Candidate candidate;
                 candidate.angle = NormalizeAngle(angle);
-                candidate.radius = std::max(minimumChildRadius, radius);
+                candidate.radius = std::clamp(
+                    radius,
+                    placement.minimumRadius,
+                    placement.baseRadius + maxRadialAdjustment
+                );
                 candidate.center = PolarPoint(candidate.radius, candidate.angle);
 
+                if (placement.hasExpandedSubtree &&
+                    Distance(parentCenter, candidate.center) > placement.maxEdgeLength + 0.01f) {
+                    return candidate;
+                }
                 if (overlapsAnyNode(candidate.center, index, true)) return candidate;
 
                 candidate.edgeHits = countEdgeHits(candidate.center, index, true);
@@ -806,6 +994,10 @@ void RadialLayout::Calculate(const Graph& graph) {
             };
 
             best = evaluateCandidate(placement.baseAngle, preferredRadius);
+            // Preserve the compact, evenly packed ring for collapsed nodes.
+            // Only an expanded branch root is allowed to change its incoming
+            // edge to improve a clear line; ordinary edges use the gentle curve
+            // fallback instead of pushing unrelated collapsed nodes outward.
             if (!best.valid || best.edgeHits > 0) {
                 for (float angleOffset : angleOffsets) {
                     if (std::fabs(angleOffset) > config.maxEdgeAngularAdjustment + Epsilon)
@@ -814,8 +1006,8 @@ void RadialLayout::Calculate(const Graph& graph) {
                         const float candidateAngle = placement.baseAngle + angleOffset;
                         const float candidateRadius = std::clamp(
                             preferredRadius + radiusOffset,
-                            minimumChildRadius,
-                            ringRadius + maxRadialAdjustment
+                            placement.minimumRadius,
+                            placement.baseRadius + maxRadialAdjustment
                         );
                         Candidate candidate = evaluateCandidate(candidateAngle, candidateRadius);
                         if (!candidate.valid) continue;
@@ -824,12 +1016,12 @@ void RadialLayout::Calculate(const Graph& graph) {
                 }
             }
 
-            // The base ring position is a guaranteed fallback because the
-            // angular packer already reserved enough room for every node.
+            // The precomputed branch-specific position is the deterministic
+            // fallback. It already respects the incoming-edge stretch cap.
             if (!best.valid) {
                 best.angle = placement.baseAngle;
-                best.radius = ringRadius;
-                best.center = PolarPoint(ringRadius, placement.baseAngle);
+                best.radius = placement.baseRadius;
+                best.center = PolarPoint(placement.baseRadius, placement.baseAngle);
             }
 
             placement.angle = best.angle;
@@ -900,9 +1092,6 @@ void RadialLayout::Calculate(const Graph& graph) {
             // visually strange bends. The layout's radial growth should make
             // room first; this curve is only a restrained local fallback.
             childLayout->edgeRoute.clear();
-            childLayout->hasEdgeBend =
-                std::fabs(childLayout->edgeBend.x) +
-                std::fabs(childLayout->edgeBend.y) > 0.5f;
         }
 
         parents = std::move(nextParents);

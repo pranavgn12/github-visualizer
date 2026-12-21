@@ -1593,6 +1593,144 @@ void DrawLayoutEdge(Vector2 start, Vector2 end,
     }
 }
 
+// Top-level branches establish a colour family. Nested directories receive
+// both a restrained hue shift and a depth-aware lightness variant; files inherit
+// their containing directory's exact colour. The shifts stay modest and every
+// result is constrained for readable white text.
+Color GetBranchColor(const Graph& graph, const GraphNode* node)
+{
+    if (!node) return Color{65, 150, 110, 255};
+    if (node->IsRepository()) return Color{75, 125, 220, 255};
+
+    static constexpr Color branchPalette[] = {
+        {48, 126, 103, 255},  // teal green
+        {91, 111, 166, 255},  // muted blue
+        {145, 91, 145, 255},  // muted purple
+        {166, 105, 61, 255},  // amber
+        {54, 126, 143, 255},  // cyan teal
+        {151, 82, 105, 255},  // rose
+        {111, 125, 62, 255},  // olive
+        {105, 91, 157, 255},  // violet
+        {157, 105, 119, 255}, // dusty pink
+        {65, 126, 119, 255},  // sea green
+        {145, 119, 57, 255},  // ochre
+        {76, 105, 151, 255}   // slate blue
+    };
+
+    const GraphNode* root = graph.GetRoot();
+    if (!root) return branchPalette[0];
+
+    // Find the first node below the repository root: this selects the hue family.
+    const GraphNode* branch = node;
+    while (branch && branch->parentId != root->id && branch->parentId != 0)
+        branch = graph.GetNode(branch->parentId);
+    if (!branch) return branchPalette[0];
+
+    std::size_t branchIndex = 0;
+    for (; branchIndex < root->children.size(); ++branchIndex)
+        if (root->children[branchIndex] == branch->id) break;
+    if (branchIndex >= root->children.size()) branchIndex = 0;
+
+    Color base = branchPalette[branchIndex %
+        (sizeof(branchPalette) / sizeof(branchPalette[0]))];
+
+    // A file takes the exact shade of its containing directory.
+    const GraphNode* shadeNode = node->IsFile() ? graph.GetNode(node->parentId) : node;
+    if (!shadeNode || shadeNode->IsRepository() || shadeNode->id == branch->id)
+        return base;
+
+    const GraphNode* parent = graph.GetNode(shadeNode->parentId);
+    if (!parent) return base;
+
+    std::size_t directoryOrdinal = 0;
+    for (NodeId siblingId : parent->children) {
+        const GraphNode* sibling = graph.GetNode(siblingId);
+        if (!sibling || !sibling->IsDirectory()) continue;
+        if (siblingId == shadeNode->id) break;
+        ++directoryOrdinal;
+    }
+
+    // Determine nesting depth below the top-level branch. Depth rotates the
+    // shade sequence so nested levels do not repeat the same visual pattern.
+    int depth = 0;
+    const GraphNode* cursor = shadeNode;
+    while (cursor && cursor->id != branch->id && cursor->parentId != 0) {
+        cursor = graph.GetNode(cursor->parentId);
+        if (cursor && cursor->id != branch->id) ++depth;
+    }
+
+    // Distinct but restrained lightness and hue offsets make nested sibling
+    // directories easier to tell apart without abandoning their branch family.
+    static constexpr float lightnessLevels[] = {
+        0.315f, 0.385f, 0.345f, 0.405f, 0.295f, 0.365f, 0.395f, 0.330f
+    };
+    static constexpr float hueOffsets[] = {
+        -14.0f, 12.0f, -6.0f, 18.0f, -19.0f, 7.0f, 15.0f, -11.0f
+    };
+    const std::size_t shadeIndex = (directoryOrdinal +
+        static_cast<std::size_t>(std::max(depth - 1, 0) * 3)) %
+        (sizeof(lightnessLevels) / sizeof(lightnessLevels[0]));
+    float targetL = lightnessLevels[shadeIndex];
+    const float hueOffset = hueOffsets[shadeIndex] +
+        ((depth % 2 == 0) ? 5.0f : 0.0f);
+
+    // Convert the branch colour to HSL. Small hue shifts distinguish nested
+    // directories while keeping them recognizably related to the top-level hue.
+    const float r = base.r / 255.0f;
+    const float g = base.g / 255.0f;
+    const float b = base.b / 255.0f;
+    const float maxC = std::max({r, g, b});
+    const float minC = std::min({r, g, b});
+    const float delta = maxC - minC;
+    float h = 0.0f;
+    float l = (maxC + minC) * 0.5f;
+    float sat = 0.0f;
+    if (delta > 0.0001f) {
+        sat = delta / (1.0f - std::fabs(2.0f * l - 1.0f));
+        if (maxC == r) h = 60.0f * std::fmod((g - b) / delta, 6.0f);
+        else if (maxC == g) h = 60.0f * ((b - r) / delta + 2.0f);
+        else h = 60.0f * ((r - g) / delta + 4.0f);
+        if (h < 0.0f) h += 360.0f;
+    }
+    h = std::fmod(h + hueOffset + 360.0f, 360.0f);
+    sat = std::min(0.84f, sat * 1.08f);
+
+    auto hslToRgb = [](float hue, float saturation, float lightness) {
+        const float c = (1.0f - std::fabs(2.0f * lightness - 1.0f)) * saturation;
+        const float x = c * (1.0f - std::fabs(std::fmod(hue / 60.0f, 2.0f) - 1.0f));
+        const float m = lightness - c * 0.5f;
+        float rr = 0.0f, gg = 0.0f, bb = 0.0f;
+        if (hue < 60.0f) { rr = c; gg = x; }
+        else if (hue < 120.0f) { rr = x; gg = c; }
+        else if (hue < 180.0f) { gg = c; bb = x; }
+        else if (hue < 240.0f) { gg = x; bb = c; }
+        else if (hue < 300.0f) { rr = x; bb = c; }
+        else { rr = c; bb = x; }
+        return Color{
+            static_cast<unsigned char>(std::clamp((rr + m) * 255.0f, 0.0f, 255.0f)),
+            static_cast<unsigned char>(std::clamp((gg + m) * 255.0f, 0.0f, 255.0f)),
+            static_cast<unsigned char>(std::clamp((bb + m) * 255.0f, 0.0f, 255.0f)), 255};
+    };
+
+    auto whiteContrast = [](Color c) {
+        auto linear = [](float channel) {
+            channel /= 255.0f;
+            return channel <= 0.04045f ? channel / 12.92f
+                : std::pow((channel + 0.055f) / 1.055f, 2.4f);
+        };
+        const float luminance = 0.2126f * linear(c.r) +
+            0.7152f * linear(c.g) + 0.0722f * linear(c.b);
+        return 1.05f / (luminance + 0.05f);
+    };
+
+    Color result = hslToRgb(h, sat, targetL);
+    while (whiteContrast(result) < 4.6f && targetL > 0.25f) {
+        targetL -= 0.008f;
+        result = hslToRgb(h, sat, targetL);
+    }
+    return result;
+}
+
 void DrawGraphShapes()
 {
     const bool leftHeld = (ReadBrowserMouseInput().buttons & LEFT_BUTTON_MASK) != 0;
@@ -1680,7 +1818,8 @@ void DrawGraphShapes()
             const float width = (node->IsFile() ? 90.0f : (node->IsRepository() ? 100.0f : 110.0f)) * animation.scale;
             const float height = (node->IsFile() ? 34.0f : (node->IsRepository() ? 100.0f : 42.0f)) * animation.scale;
             if (animation.scale <= 0.001f) continue;
-            Color fill = node->IsDirectory() ? Color{65,150,110,(unsigned char)(255*animation.alpha)} : Color{190,130,65,(unsigned char)(255*animation.alpha)};
+            Color fill = GetBranchColor(repo.graph, node);
+            fill.a = static_cast<unsigned char>(255 * animation.alpha);
             Vector2 center{animation.current.x+repo.origin.x, animation.current.y+repo.origin.y};
             Rectangle rect{center.x-width*0.5f,center.y-height*0.5f,width,height};
             if (!IntersectsViewport(rect.x, rect.y, rect.width, rect.height, view)) continue;
@@ -1702,7 +1841,7 @@ void DrawGraphShapes()
             NodeHandle handle{static_cast<int>(i), id};
             const bool hovered = handle == hoveredNode;
             const bool pressed = handle == pressedNode && leftHeld;
-            Color base = node->IsRepository() ? Color{75,125,220,255} : (node->IsDirectory() ? Color{65,150,110,255} : Color{190,130,65,255});
+            Color base = GetBranchColor(repo.graph, node);
             base.a = (unsigned char)(base.a * alpha);
             const float scale = animation != repo.animations.end() ? animation->second.scale : 1.0f;
             if (scale <= 0.001f) continue;
