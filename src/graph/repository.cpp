@@ -1,11 +1,8 @@
 
 #include "graph/repository.h"
 
-Graph CreateDummyRepository() {
+Graph CreateDummyRepository(const std::string& owner, const std::string& repo) {
     Graph graph;
-
-    const std::string owner = "demo-user";
-    const std::string repo = "project-atlas";
 
     const std::string baseUrl =
         "https://github.com/" + owner + "/" + repo;

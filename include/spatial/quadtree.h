@@ -21,6 +21,7 @@ class Quadtree {
 public:
     void Build(const std::vector<SpatialEntry>& entries);
     std::vector<NodeId> QueryPoint(float x, float y) const;
+    std::vector<NodeId> QueryRect(const SpatialBounds& area) const;
     void Clear();
 
 private:
@@ -39,6 +40,9 @@ private:
     void Subdivide(TreeNode& node);
     void Query(const TreeNode& node, float x, float y,
                std::vector<NodeId>& results) const;
+    void QueryRect(const TreeNode& node, const SpatialBounds& area,
+                   std::vector<NodeId>& results) const;
+    static bool Intersects(const SpatialBounds& a, const SpatialBounds& b);
     static bool Contains(const SpatialBounds& bounds, float x, float y);
     static int FittingChild(const TreeNode& node, const SpatialBounds& bounds);
 };

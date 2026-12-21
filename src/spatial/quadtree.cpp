@@ -126,6 +126,32 @@ std::vector<NodeId> Quadtree::QueryPoint(float x, float y) const
     return results;
 }
 
+bool Quadtree::Intersects(const SpatialBounds& a, const SpatialBounds& b)
+{
+    return a.x <= b.x + b.width && a.x + a.width >= b.x &&
+           a.y <= b.y + b.height && a.y + a.height >= b.y;
+}
+
+void Quadtree::QueryRect(const TreeNode& node, const SpatialBounds& area,
+                         std::vector<NodeId>& results) const
+{
+    if (!Intersects(node.bounds, area)) return;
+
+    for (const SpatialEntry& entry : node.entries) {
+        if (Intersects(entry.bounds, area)) results.push_back(entry.id);
+    }
+    for (const auto& child : node.children) {
+        if (child) QueryRect(*child, area, results);
+    }
+}
+
+std::vector<NodeId> Quadtree::QueryRect(const SpatialBounds& area) const
+{
+    std::vector<NodeId> results;
+    if (root) QueryRect(*root, area, results);
+    return results;
+}
+
 void Quadtree::Clear()
 {
     root.reset();
