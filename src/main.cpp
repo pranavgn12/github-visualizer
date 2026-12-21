@@ -16,6 +16,7 @@
 #include <memory>
 #include <utility>
 #include <unordered_map>
+#include <unordered_set>
 
 // ============================================================
 // CAMERA
@@ -46,11 +47,18 @@ struct NodeAnimation {
     bool removing = false;
 };
 
+struct NodePhysicsState {
+    Vector2 offset{0, 0};
+    Vector2 velocity{0, 0};
+};
+
 struct RepositoryInstance {
     Graph graph;
     RadialLayout layout;
     Quadtree spatialIndex;
     std::unordered_map<NodeId, NodeAnimation> animations;
+    std::unordered_map<NodeId, NodePhysicsState> physics;
+    bool physicsActive = false;
     std::vector<NodeId> visibleNodes; // Reused each frame; contains only viewport candidates.
     Vector2 origin;
 
@@ -128,11 +136,184 @@ float EaseOutCubic(float t)
 
 Vector2 GetCurrentNodePosition(const RepositoryInstance& repo, NodeId id)
 {
+    Vector2 position{0, 0};
     auto animation = repo.animations.find(id);
-    if (animation != repo.animations.end()) return animation->second.current;
-    const NodeLayout* layout = repo.layout.GetLayout(id);
-    if (layout) return {layout->center.x, layout->center.y};
-    return {0, 0};
+    if (animation != repo.animations.end()) position = animation->second.current;
+    else {
+        const NodeLayout* layout = repo.layout.GetLayout(id);
+        if (!layout) return position;
+        position = {layout->center.x, layout->center.y};
+    }
+
+    auto physics = repo.physics.find(id);
+    if (physics != repo.physics.end()) {
+        position.x += physics->second.offset.x;
+        position.y += physics->second.offset.y;
+    }
+    return position;
+}
+
+// A small mass-spring system lets every node move independently while
+// preserving the radial layout as its resting configuration. Parent motion
+// propagates through the hierarchy, while neighbouring siblings gently repel
+// one another when their temporary displacement brings them too close.
+bool UpdateRepositoryPhysics(RepositoryInstance& repo, float deltaTime)
+{
+    constexpr float BASE_STIFFNESS = 34.0f;
+    constexpr float BASE_DAMPING = 6.2f;
+    constexpr float PARENT_COUPLING = 10.5f;
+    constexpr float REPULSION_STRENGTH = 115.0f;
+    constexpr float POSITION_EPSILON = 0.035f;
+    constexpr float VELOCITY_EPSILON = 0.08f;
+    constexpr float FIXED_STEP = 1.0f / 120.0f;
+
+    // Clamp long frames and use fixed substeps so the spring remains stable
+    // when the browser tab briefly stalls.
+    float remaining = std::clamp(deltaTime, 0.0f, 1.0f / 20.0f);
+    while (remaining > 0.0f) {
+        const float dt = std::min(remaining, FIXED_STEP);
+        remaining -= dt;
+
+        std::unordered_map<NodeId, Vector2> forces;
+        forces.reserve(repo.physics.size());
+
+        // Individual spring-to-rest force plus a softer connection to the
+        // parent's displacement/velocity. This creates motion propagation.
+        for (const auto& [id, state] : repo.physics) {
+            const NodeLayout* layout = repo.layout.GetLayout(id);
+            const GraphNode* node = repo.graph.GetNode(id);
+            if (!layout || !layout->visible || !node) continue;
+
+            Vector2 parentOffset{0.0f, 0.0f};
+            Vector2 parentVelocity{0.0f, 0.0f};
+            auto parentState = repo.physics.find(node->parentId);
+            if (parentState != repo.physics.end()) {
+                parentOffset = parentState->second.offset;
+                parentVelocity = parentState->second.velocity;
+            }
+
+            const float depth = static_cast<float>(layout->depth);
+            const float stiffness = BASE_STIFFNESS /
+                (1.0f + std::max(0.0f, depth - 1.0f) * 0.10f);
+            const float parentInfluence = PARENT_COUPLING /
+                (1.0f + std::max(0.0f, depth - 1.0f) * 0.18f);
+
+            forces[id] = {
+                -stiffness * state.offset.x + parentInfluence * (parentOffset.x - state.offset.x)
+                    + parentInfluence * 0.22f * parentVelocity.x,
+                -stiffness * state.offset.y + parentInfluence * (parentOffset.y - state.offset.y)
+                    + parentInfluence * 0.22f * parentVelocity.y
+            };
+        }
+
+        // Apply gentle repulsion between adjacent siblings only. Their radial
+        // ordering is preserved, and the work stays linear in child count.
+        std::unordered_set<NodeId> affectedParents;
+        affectedParents.reserve(repo.physics.size());
+        for (const auto& [id, state] : repo.physics) {
+            (void)state;
+            const GraphNode* node = repo.graph.GetNode(id);
+            if (node && node->parentId != 0) affectedParents.insert(node->parentId);
+        }
+        for (NodeId parentId : affectedParents) {
+            const GraphNode* owner = repo.graph.GetNode(parentId);
+            if (!owner) continue;
+            const auto& siblings = owner->children;
+            for (std::size_t i = 0; i + 1 < siblings.size(); ++i) {
+                const NodeId id = siblings[i];
+                const NodeId nextId = siblings[i + 1];
+                auto state = repo.physics.find(id);
+                auto nextState = repo.physics.find(nextId);
+                const NodeLayout* aLayout = repo.layout.GetLayout(id);
+                const NodeLayout* bLayout = repo.layout.GetLayout(nextId);
+                if (state == repo.physics.end() || nextState == repo.physics.end() ||
+                    !aLayout || !bLayout || !aLayout->visible || !bLayout->visible) continue;
+
+                const Vector2 a{aLayout->center.x + state->second.offset.x,
+                                aLayout->center.y + state->second.offset.y};
+                const Vector2 b{bLayout->center.x + nextState->second.offset.x,
+                                bLayout->center.y + nextState->second.offset.y};
+                const float dx = b.x - a.x;
+                const float dy = b.y - a.y;
+                const float distanceSq = dx*dx + dy*dy;
+                const float minimum = 0.42f * (std::max(aLayout->width, aLayout->height) +
+                                               std::max(bLayout->width, bLayout->height));
+                if (distanceSq < minimum * minimum && distanceSq > 0.001f) {
+                    const float distance = std::sqrt(distanceSq);
+                    const float strength = REPULSION_STRENGTH * (minimum - distance) / minimum;
+                    const Vector2 push{(dx / distance) * strength, (dy / distance) * strength};
+                    forces[id].x -= push.x;
+                    forces[id].y -= push.y;
+                    forces[nextId].x += push.x;
+                    forces[nextId].y += push.y;
+                }
+            }
+        }
+
+        for (auto& [id, state] : repo.physics) {
+            if (forces.find(id) == forces.end()) continue;
+            const Vector2 force = forces[id];
+            const NodeLayout* nodeLayout = repo.layout.GetLayout(id);
+            if (!nodeLayout) continue;
+            const float mass = 1.0f + std::max(0.0f,
+                static_cast<float>(nodeLayout->depth - 1)) * 0.12f;
+            state.velocity.x += (force.x / mass - BASE_DAMPING * state.velocity.x) * dt;
+            state.velocity.y += (force.y / mass - BASE_DAMPING * state.velocity.y) * dt;
+            state.offset.x += state.velocity.x * dt;
+            state.offset.y += state.velocity.y * dt;
+        }
+    }
+
+    bool active = false;
+    for (auto it = repo.physics.begin(); it != repo.physics.end();) {
+        const NodeLayout* layout = repo.layout.GetLayout(it->first);
+        if (!layout || !layout->visible) {
+            it = repo.physics.erase(it);
+            continue;
+        }
+        const NodePhysicsState& state = it->second;
+        if (std::fabs(state.offset.x) < POSITION_EPSILON &&
+            std::fabs(state.offset.y) < POSITION_EPSILON &&
+            std::fabs(state.velocity.x) < VELOCITY_EPSILON &&
+            std::fabs(state.velocity.y) < VELOCITY_EPSILON) {
+            it = repo.physics.erase(it);
+        } else {
+            active = true;
+            ++it;
+        }
+    }
+    repo.physicsActive = active || !repo.physics.empty();
+    return repo.physicsActive;
+}
+
+void ApplyRepositoryDragDisplacement(RepositoryInstance& repo, Vector2 displacement, NodeId draggedNodeId)
+{
+    if (displacement.x == 0.0f && displacement.y == 0.0f) return;
+
+    // The repository origin moves with the dragged node. Other nodes receive
+    // a small counter-offset, so they follow immediately but trail slightly
+    // before the spring pulls them back into their radial arrangement. This
+    // includes the root node; the dragged node itself remains the anchor.
+    const float movement = std::sqrt(displacement.x * displacement.x + displacement.y * displacement.y);
+    const Vector2 perpendicular = movement > 0.001f
+        ? Vector2{-displacement.y / movement, displacement.x / movement}
+        : Vector2{0.0f, 0.0f};
+
+    for (const auto& [id, nodeLayout] : repo.layout.GetLayouts()) {
+        if (!nodeLayout.visible || id == draggedNodeId) continue;
+        NodePhysicsState& state = repo.physics[id];
+        constexpr float FOLLOW_LAG = 0.30f;
+        state.offset.x -= displacement.x * FOLLOW_LAG;
+        state.offset.y -= displacement.y * FOLLOW_LAG;
+
+        const float depth = static_cast<float>(nodeLayout.depth);
+        const float depthFactor = 1.0f + std::min(depth, 5.0f) * 0.12f;
+        const float sideImpulse = std::min(movement * 0.30f, 26.0f) * depthFactor;
+        const float sign = (id % 2 == 0) ? 1.0f : -1.0f;
+        state.velocity.x += perpendicular.x * sideImpulse * sign;
+        state.velocity.y += perpendicular.y * sideImpulse * sign;
+    }
+    repo.physicsActive = !repo.physics.empty();
 }
 
 void StartLayoutAnimation(RepositoryInstance& repo,
@@ -571,16 +752,29 @@ NodeHandle GetNodeAtPosition(Vector2 mouseWorld)
     for (std::size_t i = 0; i < repositories.size(); ++i) {
         RepositoryInstance& repo = *repositories[i];
         const Vector2 local{mouseWorld.x - repo.origin.x, mouseWorld.y - repo.origin.y};
-        const auto candidates = repo.spatialIndex.QueryPoint(local.x, local.y);
+        std::vector<NodeId> physicsCandidates;
+        const std::vector<NodeId>* candidates = nullptr;
+        if (repo.physicsActive) {
+            physicsCandidates.reserve(repo.visibleNodes.size());
+            for (NodeId id : repo.visibleNodes) physicsCandidates.push_back(id);
+            candidates = &physicsCandidates;
+        } else {
+            physicsCandidates = repo.spatialIndex.QueryPoint(local.x, local.y);
+            candidates = &physicsCandidates;
+        }
 
-        for (NodeId id : candidates) {
+        for (NodeId id : *candidates) {
             const NodeLayout* nodeLayout = repo.layout.GetLayout(id);
             const GraphNode* node = repo.graph.GetNode(id);
             if (!nodeLayout || !node || !nodeLayout->visible) continue;
 
+            const Vector2 nodeCenter = GetCurrentNodePosition(repo, id);
+            const Rectangle nodeRect{nodeCenter.x - nodeLayout->width * 0.5f,
+                                     nodeCenter.y - nodeLayout->height * 0.5f,
+                                     nodeLayout->width, nodeLayout->height};
             const bool hit = node->IsRepository()
-                ? CheckCollisionPointCircle(local, Vector2{nodeLayout->center.x, nodeLayout->center.y}, nodeLayout->width * 0.5f)
-                : CheckCollisionPointRec(local, GetNodeRectangle(*nodeLayout));
+                ? CheckCollisionPointCircle(local, nodeCenter, nodeLayout->width * 0.5f)
+                : CheckCollisionPointRec(local, nodeRect);
             const float area = nodeLayout->width * nodeLayout->height;
             if (hit && (nodeLayout->depth > bestDepth ||
                 (nodeLayout->depth == bestDepth && area < bestArea))) {
@@ -810,11 +1004,15 @@ void UpdateCamera()
         if (pressedNode.IsValid()) {
             RepositoryInstance& repo = *repositories[pressedNode.repositoryIndex];
             const GraphNode* node = repo.graph.GetNode(pressedNode.nodeId);
-            // Only the central repository bubble is draggable. Other nodes
-            // retain their existing click-to-expand behaviour.
-            if (node && node->IsRepository()) {
-                repositoryDragOffset = {mouseWorld.x - repo.origin.x,
-                                        mouseWorld.y - repo.origin.y};
+            // Any node can be used as the drag anchor. Preserve the pointer's
+            // offset from that node so the selected node, not the repo centre,
+            // stays under the pointer while the rest of the hierarchy springs.
+            if (node) {
+                const Vector2 nodeLocal = GetCurrentNodePosition(repo, pressedNode.nodeId);
+                repositoryDragOffset = {
+                    mouseWorld.x - (repo.origin.x + nodeLocal.x),
+                    mouseWorld.y - (repo.origin.y + nodeLocal.y)
+                };
             }
             needsRedraw = true;
         } else {
@@ -834,15 +1032,32 @@ void UpdateCamera()
         if (dx*dx + dy*dy > CLICK_DRAG_THRESHOLD*CLICK_DRAG_THRESHOLD) {
             nodePressMoved = true;
             const GraphNode* node = repositories[pressedNode.repositoryIndex]->graph.GetNode(pressedNode.nodeId);
-            if (node && node->IsRepository()) draggingRepository = true;
+            if (node) draggingRepository = true;
         }
     }
 
     if (draggingRepository && leftHeld && pressedNode.IsValid()) {
         RepositoryInstance& repo = *repositories[pressedNode.repositoryIndex];
-        repo.origin = {mouseWorld.x - repositoryDragOffset.x,
-                       mouseWorld.y - repositoryDragOffset.y};
-        needsRedraw = true;
+        const NodeLayout* draggedLayout = repo.layout.GetLayout(pressedNode.nodeId);
+        if (draggedLayout) {
+            // Move the whole repository by the amount needed to keep the
+            // selected node under the pointer. The selected node can be the
+            // root, a directory, or a file. Every other visible node (root
+            // included) follows with a subtle spring-like lag.
+            const Vector2 previousAnchor = GetCurrentNodePosition(repo, pressedNode.nodeId);
+            const Vector2 desiredAnchor{
+                mouseWorld.x - repositoryDragOffset.x - repo.origin.x,
+                mouseWorld.y - repositoryDragOffset.y - repo.origin.y
+            };
+            const Vector2 displacement{desiredAnchor.x - previousAnchor.x,
+                                       desiredAnchor.y - previousAnchor.y};
+
+            repo.origin.x += displacement.x;
+            repo.origin.y += displacement.y;
+            ApplyRepositoryDragDisplacement(repo, displacement, pressedNode.nodeId);
+            repo.physicsActive = true;
+            needsRedraw = true;
+        }
     }
 
     if (draggingCanvas) {
@@ -971,6 +1186,19 @@ void PrepareVisibleNodes()
             view.right - view.left, view.bottom - view.top
         };
         repo.visibleNodes = repo.spatialIndex.QueryRect(localView);
+
+        // Include spring-displaced nodes at their current positions, even when
+        // their resting layout positions are outside the viewport.
+        for (const auto& [id, physics] : repo.physics) {
+            const NodeLayout* layout = repo.layout.GetLayout(id);
+            if (!layout || !layout->visible) continue;
+            const float x = layout->center.x + physics.offset.x + repo.origin.x;
+            const float y = layout->center.y + physics.offset.y + repo.origin.y;
+            if (IntersectsViewport(x - layout->width * 0.5f,
+                                   y - layout->height * 0.5f,
+                                   layout->width, layout->height, view))
+                repo.visibleNodes.push_back(id);
+        }
 
         // Include an animated node when its current position is visible, even
         // if its final layout position is outside the viewport.
@@ -1280,8 +1508,10 @@ void UpdateDrawFrame()
     UpdateCamera();
     bool animationActive = false;
     const float deltaTime = std::min(GetFrameTime(), 0.05f);
-    for (auto& repo : repositories)
+    for (auto& repo : repositories) {
         animationActive = UpdateNodeAnimations(*repo, deltaTime) || animationActive;
+        animationActive = UpdateRepositoryPhysics(*repo, deltaTime) || animationActive;
+    }
     if (animationActive) needsRedraw = true;
 
     if (!needsRedraw)
