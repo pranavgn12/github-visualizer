@@ -24,6 +24,17 @@
 
 Camera2D camera = { 0 };
 bool needsRedraw = true;
+struct RepositoryInstance;
+
+// Smooth camera follow and subtree framing during directory toggles.
+Vector2 autoCameraPanTarget{0, 0};
+float autoCameraZoomTarget = 1.0f;
+bool autoCameraPanActive = false;
+bool autoCameraZoomActive = false;
+void ScheduleDirectoryCamera(const RepositoryInstance& repo, NodeId directoryId,
+                             const std::unordered_map<NodeId, NodeLayout>& layouts,
+                             bool includeDescendants);
+bool UpdateAutoCameraPan(float deltaTime);
 
 // ============================================================
 // GRAPH DATA
@@ -43,8 +54,11 @@ struct NodeAnimation {
     float scale = 1.0f;
     float elapsed = 0.0f;
     float duration = 0.35f;
+    float highlightElapsed = 0.0f;
     bool active = false;
     bool removing = false;
+    bool highlightMovement = false;
+    bool highlightActive = false;
 };
 
 struct NodePhysicsState {
@@ -437,7 +451,8 @@ bool UpdateRepositoryDragSpring(RepositoryInstance& repo, float deltaTime,
 }
 
 void StartLayoutAnimation(RepositoryInstance& repo,
-                          const std::unordered_map<NodeId, NodeLayout>& oldLayouts)
+                          const std::unordered_map<NodeId, NodeLayout>& oldLayouts,
+                          NodeId highlightedDirectory = NodeId{})
 {
     constexpr float DURATION = 0.35f;
 
@@ -470,7 +485,17 @@ void StartLayoutAnimation(RepositoryInstance& repo,
         animation.targetScale = 1.0f;
         animation.scale = animation.startScale;
         animation.duration = DURATION;
-        animation.active = (std::fabs(start.x-target.x) > 0.1f || std::fabs(start.y-target.y) > 0.1f || animation.startAlpha < 1.0f || animation.startScale < 1.0f);
+        const float movementX = target.x - start.x;
+        const float movementY = target.y - start.y;
+        const float movementDistance = std::hypot(movementX, movementY);
+        animation.active = (movementDistance > 0.1f || animation.startAlpha < 1.0f || animation.startScale < 1.0f);
+        // Only the directory the user clicked is highlighted. Other nodes
+        // retain their normal colours even when the layout moves them.
+        animation.highlightMovement =
+            highlightedDirectory != NodeId{} && id == highlightedDirectory &&
+            wasVisible && movementDistance > 2.0f;
+        animation.highlightActive = animation.highlightMovement;
+        animation.highlightElapsed = 0.0f;
         animation.removing = false;
         if (!animation.active) { animation.current = target; animation.alpha = 1.0f; }
         repo.animations[id] = animation;
@@ -527,6 +552,19 @@ bool UpdateNodeAnimations(RepositoryInstance& repo, float deltaTime)
                 animation.active = false;
             } else anyActive = true;
         }
+
+        // Keep the movement glow visible briefly after the node has landed,
+        // then fade it out while the node stays at its final position.
+        if (animation.highlightActive && !animation.active && !animation.removing) {
+            animation.highlightElapsed += deltaTime;
+            constexpr float HIGHLIGHT_HOLD = 0.50f;
+            constexpr float HIGHLIGHT_FADE = 0.65f;
+            if (animation.highlightElapsed < HIGHLIGHT_HOLD + HIGHLIGHT_FADE)
+                anyActive = true;
+            else
+                animation.highlightActive = false;
+        }
+
         if (animation.removing && !animation.active) it = repo.animations.erase(it);
         else ++it;
     }
@@ -946,6 +984,8 @@ EM_BOOL OnBrowserTouch(int eventType, const EmscriptenTouchEvent* event, void*)
 
             if (eventType == EMSCRIPTEN_EVENT_TOUCHMOVE && multiTouchActive &&
                 previousPinchDistance > 1.0f && distance > 1.0f) {
+                autoCameraPanActive = false;
+                autoCameraZoomActive = false;
                 const Vector2 before = GetScreenToWorld2D(midpoint, camera);
             const float ratio = distance / previousPinchDistance;
             camera.zoom = std::clamp(camera.zoom * ratio, 0.2f, 4.0f);
@@ -1297,6 +1337,8 @@ void UpdateCamera()
     if (draggingCanvas) {
         Vector2 delta{mouse.x-previousMousePosition.x, mouse.y-previousMousePosition.y};
         if (delta.x != 0 || delta.y != 0) {
+            autoCameraPanActive = false;
+            autoCameraZoomActive = false;
             camera.target.x -= delta.x/camera.zoom;
             camera.target.y -= delta.y/camera.zoom;
             needsRedraw = true;
@@ -1310,6 +1352,7 @@ void UpdateCamera()
         if (!nodePressMoved && released == pressedNode) {
             RepositoryInstance& repo = *repositories[pressedNode.repositoryIndex];
             GraphNode* node = repo.graph.GetNode(pressedNode.nodeId);
+            NodeId highlightedDirectory{};
             if (node && node->IsRepository()) {
                 bool wasExpanded = node->isExpanded;
                 std::vector<NodeId> pending = node->children;
@@ -1322,11 +1365,22 @@ void UpdateCamera()
                 }
                 repo.graph.SetExpanded(node->id, !wasExpanded);
             } else if (node && node->IsDirectory() && node->HasChildren()) {
-                repo.graph.SetExpanded(node->id, !node->isExpanded);
+                const bool expanding = !node->isExpanded;
+                repo.graph.SetExpanded(node->id, expanding);
+                highlightedDirectory = node->id;
             }
             const auto previousLayouts = repo.layout.GetLayouts();
             repo.layout.Calculate(repo.graph);
-            StartLayoutAnimation(repo, previousLayouts);
+            StartLayoutAnimation(repo, previousLayouts, highlightedDirectory);
+
+            // Frame the expanded subtree when opening. When closing, frame
+            // the collapsed directory together with its visible siblings.
+            if (highlightedDirectory != NodeId{}) {
+                const bool nowExpanded = node && node->isExpanded;
+                ScheduleDirectoryCamera(
+                    repo, highlightedDirectory,
+                    repo.layout.GetLayouts(), nowExpanded);
+            }
             repo.RebuildSpatialIndex();
             needsRedraw = true;
         }
@@ -1338,6 +1392,8 @@ void UpdateCamera()
     previousLeftButtonHeld = leftHeld;
     float wheel = GetMouseWheelMove();
     if (wheel != 0) {
+        autoCameraPanActive = false;
+        autoCameraZoomActive = false;
         Vector2 before = GetScreenToWorld2D(mouse, camera);
         camera.zoom = std::clamp(camera.zoom + wheel*0.1f, 0.2f, 4.0f);
         Vector2 after = GetScreenToWorld2D(mouse, camera);
@@ -1400,6 +1456,120 @@ WorldViewport GetWorldViewport()
         {(float)GetScreenWidth(), (float)GetScreenHeight()}, camera);
     return {std::min(a.x, b.x), std::min(a.y, b.y),
         std::max(a.x, b.x), std::max(a.y, b.y)};
+}
+
+void ScheduleDirectoryCamera(
+    const RepositoryInstance& repo, NodeId directoryId,
+    const std::unordered_map<NodeId, NodeLayout>& layouts,
+    bool includeDescendants)
+{
+    const float screenWidth = static_cast<float>(GetScreenWidth());
+    const float screenHeight = static_cast<float>(GetScreenHeight());
+    if (screenWidth <= 0.0f || screenHeight <= 0.0f) return;
+
+    float left = INFINITY, top = INFINITY;
+    float right = -INFINITY, bottom = -INFINITY;
+    std::vector<NodeId> pending{directoryId};
+
+    // On collapse, include the directory's siblings so the camera returns
+    // to a useful overview of the surrounding branch rather than zooming
+    // tightly into the now-collapsed directory.
+    if (!includeDescendants) {
+        const GraphNode* directory = repo.graph.GetNode(directoryId);
+        const GraphNode* parent = directory
+            ? repo.graph.GetNode(directory->parentId) : nullptr;
+        if (parent) {
+            for (NodeId siblingId : parent->children) {
+                if (siblingId != directoryId)
+                    pending.push_back(siblingId);
+            }
+        }
+    }
+
+    while (!pending.empty()) {
+        const NodeId id = pending.back();
+        pending.pop_back();
+        const auto it = layouts.find(id);
+        if (it != layouts.end() && it->second.visible) {
+            const NodeLayout& item = it->second;
+            left = std::min(left, item.center.x - item.width * 0.5f);
+            right = std::max(right, item.center.x + item.width * 0.5f);
+            top = std::min(top, item.center.y - item.height * 0.5f);
+            bottom = std::max(bottom, item.center.y + item.height * 0.5f);
+        }
+        if (includeDescendants) {
+            const GraphNode* graphNode = repo.graph.GetNode(id);
+            if (graphNode) {
+                for (NodeId childId : graphNode->children)
+                    pending.push_back(childId);
+            }
+        }
+    }
+    if (!std::isfinite(left) || !std::isfinite(top)) return;
+
+    const float boundsWidth = std::max(1.0f, right - left);
+    const float boundsHeight = std::max(1.0f, bottom - top);
+    const Vector2 boundsCenter{
+        (left + right) * 0.5f + repo.origin.x,
+        (top + bottom) * 0.5f + repo.origin.y
+    };
+
+    // Leave breathing room around the framed content. Automatic framing may
+    // zoom out as needed, but never zooms in beyond the normal 1x threshold;
+    // users remain free to zoom in manually afterward.
+    constexpr float framingMargin = 1.30f;
+    constexpr float MAX_AUTOMATIC_ZOOM = 1.0f;
+    const float fitX = screenWidth / (boundsWidth * framingMargin);
+    const float fitY = screenHeight / (boundsHeight * framingMargin);
+    autoCameraZoomTarget = std::clamp(
+        std::min(fitX, fitY), 0.2f, MAX_AUTOMATIC_ZOOM);
+
+    // Keep the framed content slightly left/up of dead center, matching the
+    // existing camera-follow preference while ensuring the subtree fits.
+    constexpr float targetFraction = 0.45f;
+    const Vector2 desiredScreen{
+        screenWidth * targetFraction, screenHeight * targetFraction
+    };
+    const Vector2 offsetCorrection{
+        (desiredScreen.x - camera.offset.x) / autoCameraZoomTarget,
+        (desiredScreen.y - camera.offset.y) / autoCameraZoomTarget
+    };
+    autoCameraPanTarget = {
+        boundsCenter.x - offsetCorrection.x,
+        boundsCenter.y - offsetCorrection.y
+    };
+    autoCameraPanActive = true;
+    autoCameraZoomActive = true;
+}
+
+bool UpdateAutoCameraPan(float deltaTime)
+{
+    if (draggingCanvas || draggingRepository)
+        return false;
+
+    if (!autoCameraPanActive && !autoCameraZoomActive) return false;
+
+    // Ease framing and camera movement together; graph layout animation remains
+    // independent and untouched.
+    const float blend = 1.0f - std::exp(-5.5f * deltaTime);
+    if (autoCameraPanActive) {
+        camera.target.x += (autoCameraPanTarget.x - camera.target.x) * blend;
+        camera.target.y += (autoCameraPanTarget.y - camera.target.y) * blend;
+        const float dx = autoCameraPanTarget.x - camera.target.x;
+        const float dy = autoCameraPanTarget.y - camera.target.y;
+        if (dx * dx + dy * dy < 0.25f) {
+            camera.target = autoCameraPanTarget;
+            autoCameraPanActive = false;
+        }
+    }
+    if (autoCameraZoomActive) {
+        camera.zoom += (autoCameraZoomTarget - camera.zoom) * blend;
+        if (std::fabs(autoCameraZoomTarget - camera.zoom) < 0.001f) {
+            camera.zoom = autoCameraZoomTarget;
+            autoCameraZoomActive = false;
+        }
+    }
+    return autoCameraPanActive || autoCameraZoomActive;
 }
 
 bool IntersectsViewport(float x, float y, float width, float height,
@@ -1731,6 +1901,33 @@ Color GetBranchColor(const Graph& graph, const GraphNode* node)
     return result;
 }
 
+// A restrained white mix makes the node/edge's existing hue look brighter
+// without turning it white. The effect starts strongest and fades with travel.
+Color BrightenForMovement(Color color, float amount)
+{
+    amount = std::clamp(amount, 0.0f, 0.36f);
+    color.r = static_cast<unsigned char>(color.r + (255 - color.r) * amount);
+    color.g = static_cast<unsigned char>(color.g + (255 - color.g) * amount);
+    color.b = static_cast<unsigned char>(color.b + (255 - color.b) * amount);
+    return color;
+}
+
+float GetMovementHighlight(const NodeAnimation& animation)
+{
+    if (!animation.highlightMovement || !animation.highlightActive || animation.removing)
+        return 0.0f;
+
+    constexpr float TRAVEL_GLOW = 0.30f;
+    constexpr float HIGHLIGHT_HOLD = 0.50f;
+    constexpr float HIGHLIGHT_FADE = 0.65f;
+
+    if (animation.active) return TRAVEL_GLOW;
+    const float fadeT = std::clamp(
+        (animation.highlightElapsed - HIGHLIGHT_HOLD) / HIGHLIGHT_FADE,
+        0.0f, 1.0f);
+    return TRAVEL_GLOW * (1.0f - EaseOutCubic(fadeT));
+}
+
 void DrawGraphShapes()
 {
     const bool leftHeld = (ReadBrowserMouseInput().buttons & LEFT_BUTTON_MASK) != 0;
@@ -1788,6 +1985,11 @@ void DrawGraphShapes()
             auto parentAnimation = repo.animations.find(node->parentId);
             if (parentAnimation != repo.animations.end()) alpha = std::min(alpha, parentAnimation->second.alpha);
             Color edgeColor{100, 110, 130, (unsigned char)(alpha * 210.0f)};
+            // Only the incoming edge belonging to the highlighted directory
+            // receives the colour lift. Its child edges stay at normal brightness.
+            const float edgeHighlight = childAnimation != repo.animations.end()
+                ? GetMovementHighlight(childAnimation->second) : 0.0f;
+            edgeColor = BrightenForMovement(edgeColor, edgeHighlight);
             DrawLayoutEdge(startWorld, endWorld, nodeLayout,
                            node->IsDirectory() ? 3.0f : 2.0f, edgeColor);
         }
@@ -1828,6 +2030,63 @@ void DrawGraphShapes()
                                  GetCornerSegments(height*camera.zoom),fill);
         }
 
+        // Destination hint for the one directory the user clicked:
+        // show its final footprint while it travels, then a short expanding
+        // landing ring. The hint uses that directory's own branch colour.
+        for (const auto& [id, animation] : repo.animations) {
+            if (!animation.highlightMovement || !animation.highlightActive ||
+                animation.removing) continue;
+            const GraphNode* node = repo.graph.GetNode(id);
+            const NodeLayout* layout = repo.layout.GetLayout(id);
+            if (!node || !node->IsDirectory() || !layout) continue;
+
+            const float width = layout->width;
+            const float height = layout->height;
+            const float roundness = 0.25f;
+            const Vector2 targetCenter{
+                animation.target.x + repo.origin.x,
+                animation.target.y + repo.origin.y
+            };
+            Color hintColor = GetBranchColor(repo.graph, node);
+
+            if (animation.active) {
+                // A translucent outline marks the exact destination.
+                hintColor.a = 155;
+                Rectangle targetRect{
+                    targetCenter.x - width * 0.5f,
+                    targetCenter.y - height * 0.5f,
+                    width, height
+                };
+                DrawRectangleRoundedLinesEx(
+                    targetRect, roundness,
+                    GetCornerSegments(height * camera.zoom),
+                    2.0f / std::max(camera.zoom, 0.25f),
+                    hintColor
+                );
+            } else {
+                // After arrival, the outline expands gently and fades.
+                constexpr float HOLD = 0.50f;
+                constexpr float FADE = 0.65f;
+                const float t = std::clamp(
+                    (animation.highlightElapsed - HOLD) / FADE, 0.0f, 1.0f);
+                const float eased = EaseOutCubic(t);
+                const float expansion = 5.0f + 13.0f * eased;
+                hintColor.a = static_cast<unsigned char>(150.0f * (1.0f - eased));
+                Rectangle landingRect{
+                    targetCenter.x - width * 0.5f - expansion,
+                    targetCenter.y - height * 0.5f - expansion,
+                    width + expansion * 2.0f,
+                    height + expansion * 2.0f
+                };
+                DrawRectangleRoundedLinesEx(
+                    landingRect, roundness,
+                    GetCornerSegments((height + expansion * 2.0f) * camera.zoom),
+                    2.0f / std::max(camera.zoom, 0.25f),
+                    hintColor
+                );
+            }
+        }
+
         // Draw deepest nodes first and ancestors last. This keeps children on a
         // lower visual layer while they emerge from behind their parent.
         for (NodeId id : repo.visibleNodes) {
@@ -1857,6 +2116,8 @@ void DrawGraphShapes()
                 else { Rectangle r=rect; r.x-=3; r.y-=3; r.width+=6; r.height+=6;
                     DrawRectangleRounded(r,roundness,GetCornerSegments(height*camera.zoom),outline); }
             }
+            base = BrightenForMovement(base, animation != repo.animations.end()
+                ? GetMovementHighlight(animation->second) : 0.0f);
             Color fill = pressed ? darken(base, 0.42f) : base;
             // At extreme zoom-out, tiny file nodes add clutter without useful detail.
             if (node->IsFile() && width * camera.zoom < 2.5f) continue;
@@ -1963,6 +2224,7 @@ void UpdateDrawFrame()
     UpdateCamera();
     bool animationActive = false;
     const float deltaTime = std::min(GetFrameTime(), 0.05f);
+    animationActive = UpdateAutoCameraPan(deltaTime) || animationActive;
     for (auto& repo : repositories) {
         animationActive = UpdateNodeAnimations(*repo, deltaTime) || animationActive;
         const bool isDraggedRepository = draggingRepository && pressedNode.IsValid() &&
