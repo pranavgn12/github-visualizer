@@ -762,6 +762,50 @@ Vector2 MeasureTextSize(
     );
 }
 
+// Keep the requested font size. If a label is too wide, shorten its content
+// and append three dots rather than shrinking the text to fit the node/button.
+std::string TruncateTextWithEllipsis(
+    Font* font,
+    const char* text,
+    float fontSize,
+    float maxWidth
+)
+{
+    const std::string original = text ? text : "";
+    if (original.empty() || maxWidth <= 0.0f)
+        return "";
+
+    if (MeasureTextSize(font, original.c_str(), fontSize).x <= maxWidth)
+        return original;
+
+    constexpr const char* ELLIPSIS = "...";
+    const float ellipsisWidth = MeasureTextSize(font, ELLIPSIS, fontSize).x;
+    if (ellipsisWidth > maxWidth)
+        return "";
+
+    // Advance by UTF-8 code point so truncation never leaves a broken
+    // multi-byte character at the end of a repository or file name.
+    std::size_t bestLength = 0;
+    std::size_t offset = 0;
+    while (offset < original.size()) {
+        const unsigned char lead = static_cast<unsigned char>(original[offset]);
+        std::size_t charLength = 1;
+        if ((lead & 0xE0u) == 0xC0u) charLength = 2;
+        else if ((lead & 0xF0u) == 0xE0u) charLength = 3;
+        else if ((lead & 0xF8u) == 0xF0u) charLength = 4;
+        if (offset + charLength > original.size())
+            charLength = 1;
+        offset += charLength;
+
+        const std::string candidate = original.substr(0, offset) + ELLIPSIS;
+        if (MeasureTextSize(font, candidate.c_str(), fontSize).x > maxWidth)
+            break;
+        bestLength = offset;
+    }
+
+    return original.substr(0, bestLength) + ELLIPSIS;
+}
+
 void DrawTextCentered(
     const char* text,
     Rectangle screenRect,
@@ -777,65 +821,38 @@ void DrawTextCentered(
         screenRect.height <= 0 ||
         desiredFontSize < 1.0f) {
         return;
-        }
+    }
 
-        float maxWidth = screenRect.width * 0.88f;
-    float maxHeight = screenRect.height * 0.72f;
-
-    float fontSize = desiredFontSize;
+    const float maxWidth = screenRect.width * 0.88f;
+    const float fontSize = desiredFontSize;
 
     Font* font = GetFont(weight, fontSize);
-
     if (!font)
         return;
 
-    Vector2 textSize = MeasureTextSize(
+    const std::string displayedText = TruncateTextWithEllipsis(
         font,
         text,
+        fontSize,
+        maxWidth
+    );
+    if (displayedText.empty())
+        return;
+
+    const Vector2 textSize = MeasureTextSize(
+        font,
+        displayedText.c_str(),
         fontSize
     );
 
-    if (textSize.x > maxWidth && textSize.x > 0) {
-        fontSize *= maxWidth / textSize.x;
-    }
-
-    font = GetFont(weight, fontSize);
-
-    if (!font)
-        return;
-
-    textSize = MeasureTextSize(
-        font,
-        text,
-        fontSize
-    );
-
-    if (textSize.y > maxHeight && textSize.y > 0) {
-        fontSize *= maxHeight / textSize.y;
-    }
-
-    if (fontSize < 1.0f)
-        return;
-
-    font = GetFont(weight, fontSize);
-
-    if (!font)
-        return;
-
-    textSize = MeasureTextSize(
-        font,
-        text,
-        fontSize
-    );
-
-    Vector2 position = {
+    const Vector2 position = {
         screenRect.x + (screenRect.width - textSize.x) / 2.0f,
         screenRect.y + (screenRect.height - textSize.y) / 2.0f
     };
 
     DrawTextEx(
         *font,
-        text,
+        displayedText.c_str(),
         position,
         fontSize,
         0.5f,
