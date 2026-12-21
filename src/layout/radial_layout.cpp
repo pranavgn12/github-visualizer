@@ -207,6 +207,7 @@ float EstimateSubtreeHalfArc(
     return result;
 }
 
+
 float CalculateRequiredGroupAngle(ExpandedParent& group,
                                   float ringRadius,
                                   float nodeClearance,
@@ -238,9 +239,9 @@ float CalculateRequiredGroupAngle(ExpandedParent& group,
 
             child.layoutRadius = child.baseRadius;
             if (child.hasExpandedSubtree) {
-                // No fixed incoming-edge stretch cap: give an expanded branch
-                // the radial room its estimated subtree footprint requires.
-                // The later collision pass can extend it further if necessary.
+                // No fixed edge-length cap. Expanded branch roots may move
+                // outward when their subtree needs more room; the global
+                // ring/branch packing remains compact and coordinated.
                 const float requiredRadius = child.subtreeHalfArc / targetSin;
                 child.layoutRadius = std::max(child.baseRadius, requiredRadius);
             }
@@ -786,8 +787,9 @@ void RadialLayout::Calculate(const Graph& graph) {
                         PolarPoint(child.baseRadius, placement.baseAngle)
                     );
                     placement.defaultEdgeLength = baseEdgeLength;
-                    // Expanded branches have no hard edge-length limit.
-                    // Ordinary nodes still use the compact base-ring placement.
+                    // Expanded branches have no fixed incoming-edge limit.
+                    // Their preferred radius is derived from subtree demand;
+                    // collision resolution may extend it further if needed.
                 }
                 placements.push_back(placement);
 
@@ -817,6 +819,10 @@ void RadialLayout::Calculate(const Graph& graph) {
             -0.075f, 0.075f, -0.10f, 0.10f,
             -0.125f, 0.125f, -0.15f, 0.15f
         };
+        const std::array<float, 6> radiusOffsets = {
+            0.0f, 24.0f, 48.0f, 72.0f, 96.0f, 120.0f
+        };
+
         std::vector<LayoutPoint> chosenCenters(placements.size());
         std::vector<bool> chosen(placements.size(), false);
 
@@ -915,7 +921,9 @@ void RadialLayout::Calculate(const Graph& graph) {
                     ? std::max(placement.baseRadius + 6000.0f, placement.baseRadius * 9.0f)
                     : placement.baseRadius + maxRadialAdjustment;
                 candidate.radius = std::clamp(
-                    radius, placement.minimumRadius, radialSearchLimit
+                    radius,
+                    placement.minimumRadius,
+                    radialSearchLimit
                 );
                 candidate.center = PolarPoint(candidate.radius, candidate.angle);
 
@@ -932,45 +940,36 @@ void RadialLayout::Calculate(const Graph& graph) {
                 candidate.cost = angleChange * angleChange * 5200.0f +
                     radialChange * radialChange * 0.0030f +
                     edgeChange * edgeChange * 0.0015f +
-                    static_cast<float>(candidate.edgeHits) * 1.0e12f;
+                    static_cast<float>(candidate.edgeHits) * 100000.0f;
                 candidate.valid = true;
                 return candidate;
             };
 
             best = evaluateCandidate(placement.baseAngle, preferredRadius);
-            // If the preferred position collides, search nearby angles first
-            // and progressively longer radial distances. Expanded branch roots
-            // have no fixed stretch limit: keep moving outward until a clear
-            // straight edge and collision-free destination are found.
+            // Preserve the compact, evenly packed ring for collapsed nodes.
+            // Only an expanded branch root is allowed to change its incoming
+            // edge to improve a clear line; ordinary edges use the gentle curve
+            // fallback instead of pushing unrelated collapsed nodes outward.
             if (!best.valid || best.edgeHits > 0) {
-                const float radialStep = 24.0f;
-                const float searchLimit = placement.hasExpandedSubtree
-                    ? 100000.0f // Numerical safety bound, not a design stretch ratio.
-                    : placement.baseRadius + maxRadialAdjustment;
-
                 for (float angleOffset : angleOffsets) {
                     if (std::fabs(angleOffset) > config.maxEdgeAngularAdjustment + Epsilon)
                         continue;
-
-                    // Test the current radius, then expand the incoming edge
-                    // in small increments. Stop at the first clear candidate
-                    // for this angle; later angles are compared by movement cost.
-                    float radius = preferredRadius;
-                    while (radius <= searchLimit) {
-                        Candidate candidate = evaluateCandidate(
-                            placement.baseAngle + angleOffset, radius
+                    for (float radiusOffset : radiusOffsets) {
+                        const float candidateAngle = placement.baseAngle + angleOffset;
+                        const float candidateRadius = std::clamp(
+                            preferredRadius + radiusOffset,
+                            placement.minimumRadius,
+                            placement.baseRadius + maxRadialAdjustment
                         );
-                        if (candidate.valid) {
-                            if (!best.valid || candidate.cost < best.cost) best = candidate;
-                            if (candidate.edgeHits == 0) break;
-                        }
-                        radius += std::max(radialStep, radius * 0.04f);
+                        Candidate candidate = evaluateCandidate(candidateAngle, candidateRadius);
+                        if (!candidate.valid) continue;
+                        if (!best.valid || candidate.cost < best.cost) best = candidate;
                     }
                 }
             }
 
-            // Deterministic fallback: retain the precomputed branch position
-            // if every searched position is obstructed.
+            // The precomputed branch-specific position is the deterministic
+            // fallback. It already respects the incoming-edge stretch cap.
             if (!best.valid) {
                 best.angle = placement.baseAngle;
                 best.radius = placement.baseRadius;
