@@ -24,3 +24,22 @@ are in `include/layout/radial_layout.h`.
 ## Build
 
 Run `./build.sh` with Emscripten and the bundled raylib WebAssembly library available.
+
+## Loading a GitHub repository
+
+When the app starts, paste a GitHub repository URL into the Add Repository
+popup. The visualizer currently loads public repositories without requiring a
+GitHub login. It reads the repository's default branch and fetches its Git tree
+through the GitHub REST API, then creates the graph locally in WebAssembly.
+
+- Repository metadata: `GET /repos/{owner}/{repo}`
+- File tree: `GET /repos/{owner}/{repo}/git/trees/{branch}?recursive=1`
+- If GitHub marks a recursive tree as truncated, the client falls back to
+  fetching individual tree objects with a request ceiling.
+- Private repositories are not supported without authentication.
+- Unauthenticated GitHub REST API requests are limited to 60 per hour per
+  originating IP address. Large repositories may require additional requests.
+
+The app does not embed or request a personal access token. The graph reflects
+the repository's default branch at the time it is loaded; reload it to fetch
+new changes from GitHub.

@@ -19,6 +19,7 @@
 #include <utility>
 #include <unordered_map>
 #include <unordered_set>
+#include <functional>
 
 // ============================================================
 // CAMERA
@@ -121,6 +122,10 @@ enum class RepositoryPopup { None, Add, List, ConfirmRemove };
 RepositoryPopup repositoryPopup = RepositoryPopup::Add; // Ask for a URL on startup.
 std::string repositoryUrlInput;
 std::string repositoryInputError;
+bool repositoryFetchInProgress = false;
+int repositoryFetchRequestId = 0;
+std::string pendingRepositoryOwner;
+std::string pendingRepositoryName;
 int pendingRemovalIndex = -1;
 bool uiPointerCaptured = false;
 bool uiPointerHoverClickable = false;
@@ -138,31 +143,14 @@ NodeHandle GetNodeAtPosition(Vector2 mouseWorld);
 
 void InitializeGraph()
 {
+    // Start with an empty workspace. The startup Add popup asks the user for
+    // a real public GitHub repository; no demo repositories are preloaded.
     repositories.clear();
-    repositories.push_back(std::make_unique<RepositoryInstance>(
-        CreateDummyRepository("demo-user", "project-atlas"), Vector2{-650.0f, 0.0f}));
-    repositories.push_back(std::make_unique<RepositoryInstance>(
-        CreateDummyRepository("demo-user", "wellnest"), Vector2{650.0f, 0.0f}));
-    repositoryOwners = {"demo-user", "demo-user"};
-    repositoryNames = {"project-atlas", "wellnest"};
-    selectedRepositoryIndex = 0;
-
-    // Open a different branch in each repository to demonstrate independence.
-    for (std::size_t i = 0; i < repositories.size(); ++i) {
-        Graph& graph = repositories[i]->graph;
-        GraphNode* root = graph.GetRoot();
-        if (!root) continue;
-        const char* branchName = i == 0 ? "src" : "web";
-        for (NodeId childId : root->children) {
-            GraphNode* child = graph.GetNode(childId);
-            if (child && child->name == branchName) {
-                graph.SetExpanded(childId, true);
-                break;
-            }
-        }
-        repositories[i]->layout.Calculate(graph);
-        repositories[i]->RebuildSpatialIndex();
-    }
+    repositoryOwners.clear();
+    repositoryNames.clear();
+    selectedRepositoryIndex = -1;
+    repositoryFetchInProgress = false;
+    repositoryInputError.clear();
 }
 
 // Ease-out cubic: fast at the beginning, gradually slowing near the target.
@@ -2292,7 +2280,7 @@ void DrawGraphText()
 }
 
 // ============================================================
-// REPOSITORY MANAGEMENT UI (dummy data until GitHub API integration)
+// REPOSITORY MANAGEMENT UI + GITHUB API
 // ============================================================
 
 Rectangle GetRepositoryButtonRect() {
@@ -2313,43 +2301,331 @@ bool PointInRect(Vector2 point, Rectangle rect) {
 
 bool ParseGitHubRepositoryUrl(const std::string& input, std::string& owner, std::string& name) {
     std::string value = input;
+    const auto first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return false;
+    const auto last = value.find_last_not_of(" \t\r\n");
+    value = value.substr(first, last - first + 1);
+
     const std::string prefix = "https://github.com/";
     const std::string httpPrefix = "http://github.com/";
     const std::string shortPrefix = "github.com/";
+    const std::string wwwPrefix = "https://www.github.com/";
     if (value.rfind(prefix, 0) == 0) value.erase(0, prefix.size());
     else if (value.rfind(httpPrefix, 0) == 0) value.erase(0, httpPrefix.size());
+    else if (value.rfind(wwwPrefix, 0) == 0) value.erase(0, wwwPrefix.size());
     else if (value.rfind(shortPrefix, 0) == 0) value.erase(0, shortPrefix.size());
     else return false;
 
+    // Accept a repository page URL as well as URLs with a branch/path suffix.
+    const std::size_t query = value.find_first_of("?#");
+    if (query != std::string::npos) value.resize(query);
     while (!value.empty() && value.back() == '/') value.pop_back();
+
     const std::size_t slash = value.find('/');
     if (slash == std::string::npos) return false;
     owner = value.substr(0, slash);
-    name = value.substr(slash + 1);
-    const std::size_t extra = name.find('/');
-    if (extra != std::string::npos) name = name.substr(0, extra);
-    if (name.size() > 4 && name.substr(name.size() - 4) == ".git") name.resize(name.size() - 4);
-    if (owner.empty() || name.empty()) return false;
-    if (owner == "." || owner == ".." || name == "." || name == "..") return false;
-    return true;
+    std::string remainder = value.substr(slash + 1);
+    const std::size_t nextSlash = remainder.find('/');
+    name = nextSlash == std::string::npos ? remainder : remainder.substr(0, nextSlash);
+    if (name.size() > 4 && name.substr(name.size() - 4) == ".git")
+        name.resize(name.size() - 4);
+
+    auto validPart = [](const std::string& part) {
+        if (part.empty() || part == "." || part == "..") return false;
+        for (unsigned char c : part) {
+            const bool allowed = (c >= 'a' && c <= 'z') ||
+                                 (c >= 'A' && c <= 'Z') ||
+                                 (c >= '0' && c <= '9') ||
+                                 c == '-' || c == '_' || c == '.';
+            if (!allowed) return false;
+        }
+        return true;
+    };
+    return validPart(owner) && validPart(name);
 }
 
-void AddDummyRepositoryFromInput() {
-    std::string owner, name;
-    if (!ParseGitHubRepositoryUrl(repositoryUrlInput, owner, name)) {
-        repositoryInputError = "Enter a valid github.com/owner/repository URL.";
-        return;
+std::string LowerAscii(std::string value) {
+    for (char& c : value) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
-    for (std::size_t i = 0; i < repositoryNames.size(); ++i) {
-        if (repositoryOwners[i] == owner && repositoryNames[i] == name) {
-            repositoryInputError = "This repository is already loaded.";
-            return;
+    return value;
+}
+
+std::string EncodeUrlComponent(const std::string& value) {
+    static constexpr char hex[] = "0123456789ABCDEF";
+    std::string encoded;
+    encoded.reserve(value.size());
+    for (unsigned char c : value) {
+        const bool safe = (c >= 'a' && c <= 'z') ||
+                          (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') ||
+                          c == '-' || c == '_' || c == '.' || c == '~';
+        if (safe) encoded.push_back(static_cast<char>(c));
+        else {
+            encoded.push_back('%');
+            encoded.push_back(hex[c >> 4]);
+            encoded.push_back(hex[c & 0x0F]);
         }
     }
+    return encoded;
+}
+
+std::string EncodeRepositoryPath(const std::string& path) {
+    std::string encoded;
+    std::size_t start = 0;
+    while (start <= path.size()) {
+        const std::size_t slash = path.find('/', start);
+        const std::size_t end = slash == std::string::npos ? path.size() : slash;
+        if (!encoded.empty()) encoded.push_back('/');
+        encoded += EncodeUrlComponent(path.substr(start, end - start));
+        if (slash == std::string::npos) break;
+        start = slash + 1;
+    }
+    return encoded;
+}
+
+struct GitHubTreeEntry {
+    std::string path;
+    bool isDirectory = false;
+};
+
+Graph BuildGitHubRepositoryGraph(const std::string& owner,
+                                 const std::string& name,
+                                 const std::string& branch,
+                                 const std::vector<GitHubTreeEntry>& entries) {
+    Graph graph;
+    const std::string baseUrl = "https://github.com/" + owner + "/" + name;
+    const NodeId rootId = graph.AddNode(
+        0, NodeType::Repository, name, "", baseUrl);
+    graph.SetExpanded(rootId, true);
+
+    std::unordered_map<std::string, NodeId> directoryIds;
+    directoryIds.emplace("", rootId);
+
+    auto makeWebUrl = [&](bool directory, const std::string& path) {
+        return baseUrl + (directory ? "/tree/" : "/blob/") +
+               EncodeUrlComponent(branch) + "/" + EncodeRepositoryPath(path);
+    };
+
+    std::function<NodeId(const std::string&)> ensureDirectory;
+    ensureDirectory = [&](const std::string& path) -> NodeId {
+        const auto existing = directoryIds.find(path);
+        if (existing != directoryIds.end()) return existing->second;
+
+        const std::size_t slash = path.find_last_of('/');
+        const std::string parentPath = slash == std::string::npos
+            ? "" : path.substr(0, slash);
+        const std::string directoryName = slash == std::string::npos
+            ? path : path.substr(slash + 1);
+        if (directoryName.empty()) return rootId;
+
+        const NodeId parentId = ensureDirectory(parentPath);
+        const NodeId directoryId = graph.AddNode(
+            parentId, NodeType::Directory, directoryName, path,
+            makeWebUrl(true, path));
+        if (directoryId != 0) directoryIds.emplace(path, directoryId);
+        return directoryId;
+    };
+
+    std::vector<GitHubTreeEntry> sortedEntries = entries;
+    std::sort(sortedEntries.begin(), sortedEntries.end(),
+        [](const GitHubTreeEntry& a, const GitHubTreeEntry& b) {
+            if (a.path == b.path) return a.isDirectory && !b.isDirectory;
+            return a.path < b.path;
+        });
+
+    for (const GitHubTreeEntry& entry : sortedEntries) {
+        if (entry.path.empty() || entry.path.front() == '/') continue;
+        if (entry.isDirectory) {
+            ensureDirectory(entry.path);
+            continue;
+        }
+
+        const std::size_t slash = entry.path.find_last_of('/');
+        const std::string parentPath = slash == std::string::npos
+            ? "" : entry.path.substr(0, slash);
+        const std::string fileName = slash == std::string::npos
+            ? entry.path : entry.path.substr(slash + 1);
+        if (fileName.empty()) continue;
+        const NodeId parentId = ensureDirectory(parentPath);
+        graph.AddNode(parentId, NodeType::File, fileName, entry.path,
+                      makeWebUrl(false, entry.path));
+    }
+
+    return graph;
+}
+
+// The browser performs the HTTP requests so the WebAssembly application can
+// use GitHub's public API without embedding a token or blocking the main loop.
+EM_JS(void, FetchGitHubRepository, (const char* ownerPtr, const char* repoPtr, int requestId), {
+    const owner = UTF8ToString(ownerPtr);
+    const repo = UTF8ToString(repoPtr);
+    const apiRoot = "https://api.github.com/repos/" +
+        encodeURIComponent(owner) + "/" + encodeURIComponent(repo);
+    const headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28"
+    };
+
+    const reportFailure = (message) => {
+        const size = lengthBytesUTF8(message) + 1;
+        const messagePtr = _malloc(size);
+        stringToUTF8(message, messagePtr, size);
+        Module._OnGitHubFetchFailed(requestId, messagePtr);
+        _free(messagePtr);
+    };
+
+    const allocateText = (value) => {
+        const size = lengthBytesUTF8(value) + 1;
+        const ptr = _malloc(size);
+        stringToUTF8(value, ptr, size);
+        return ptr;
+    };
+
+    const getJson = async (url) => {
+        let response;
+        try {
+            response = await fetch(url, { method: "GET", headers });
+        } catch (error) {
+            throw new Error("Could not reach GitHub. Check your internet connection and try again.");
+        }
+
+        let body = {};
+        try { body = await response.json(); } catch (_) {}
+        if (!response.ok) {
+            if (response.status === 404) {
+                throw new Error("Repository not found, or it is private. Only public repositories can be loaded without login.");
+            }
+            if (response.status === 403 || response.status === 429) {
+                const remaining = response.headers.get("x-ratelimit-remaining");
+                const reset = response.headers.get("x-ratelimit-reset");
+                if (remaining === "0" && reset) {
+                    const resetTime = new Date(Number(reset) * 1000).toLocaleTimeString();
+                    throw new Error("GitHub's unauthenticated API limit has been reached. Try again after " + resetTime + ".");
+                }
+                throw new Error("GitHub temporarily rate-limited this request. Please try again shortly.");
+            }
+            const detail = body && typeof body.message === "string" ? body.message : "";
+            throw new Error(detail ? "GitHub API error: " + detail : "GitHub returned HTTP " + response.status + ".");
+        }
+        return body;
+    };
+
+    (async () => {
+        try {
+            const metadata = await getJson(apiRoot);
+            const branch = metadata && typeof metadata.default_branch === "string"
+                ? metadata.default_branch : "";
+
+            // A newly created, empty public repository may not have a branch yet.
+            // It is still a valid repository, so load its root node with no children.
+            let entries = [];
+            const repositorySize = Number(metadata && metadata.size);
+            if (!branch || repositorySize === 0) {
+                if (!branch && repositorySize !== 0) {
+                    throw new Error("GitHub did not return a default branch for this repository.");
+                }
+            } else {
+                const treeUrl = apiRoot + "/git/trees/" + encodeURIComponent(branch) + "?recursive=1";
+                let treeResponse;
+                try {
+                    treeResponse = await getJson(treeUrl);
+                } catch (error) {
+                    if (error && error.message && error.message.startsWith("Repository not found")) {
+                        throw new Error("Could not read the default branch tree. The repository may be empty or its default branch may have changed.");
+                    }
+                    throw error;
+                }
+                if (!Array.isArray(treeResponse.tree) || !treeResponse.sha) {
+                    throw new Error("GitHub returned an unexpected repository tree response.");
+                }
+
+                if (!treeResponse.truncated) {
+                    entries = treeResponse.tree
+                        .filter(item => item && typeof item.path === "string" &&
+                            (item.type === "tree" || item.type === "blob" || item.type === "commit"))
+                        .map(item => ({ path: item.path, type: item.type === "tree" ? 1 : 2 }));
+                } else {
+                    // GitHub caps recursive tree responses at 100,000 entries / 7 MB.
+                    // Fall back to walking individual tree objects, with a per-load
+                    // request ceiling to avoid burning the unauthenticated API quota.
+                    const requestLimit = 45;
+                    let treeRequests = 0;
+                    const visited = new Set();
+                    const walkTree = async (treeSha, prefix) => {
+                        // The same Git tree object can be referenced from two
+                        // different paths, so include the path in this key.
+                        const visitKey = prefix + ":" + treeSha;
+                        if (visited.has(visitKey)) return;
+                        visited.add(visitKey);
+                        treeRequests += 1;
+                        if (treeRequests > requestLimit) {
+                            throw new Error("This repository has a very large tree. Loading it would require too many unauthenticated GitHub API requests. Try a smaller repository or try again later.");
+                        }
+                        const payload = await getJson(apiRoot + "/git/trees/" + encodeURIComponent(treeSha));
+                        if (!Array.isArray(payload.tree) || payload.truncated) {
+                            throw new Error("GitHub could not return one of this repository's directories completely.");
+                        }
+                        for (const item of payload.tree) {
+                            if (!item || typeof item.path !== "string") continue;
+                            const path = prefix ? prefix + "/" + item.path : item.path;
+                            if (item.type === "tree") {
+                                entries.push({ path, type: 1 });
+                                if (entries.length > 100000) {
+                                    throw new Error("This repository has more than 100,000 tree entries, which is beyond the current visualizer limit.");
+                                }
+                                if (item.sha) await walkTree(item.sha, path);
+                            } else if (item.type === "blob" || item.type === "commit") {
+                                entries.push({ path, type: 2 });
+                                if (entries.length > 100000) {
+                                    throw new Error("This repository has more than 100,000 tree entries, which is beyond the current visualizer limit.");
+                                }
+                            }
+                        }
+                    };
+                    await walkTree(treeResponse.sha, "");
+                }
+            }
+
+            // Pack entries as: one-byte type, four-byte little-endian UTF-8
+            // path length, then the path bytes. This avoids JSON parsing in C++.
+            const encoder = new TextEncoder();
+            const encoded = entries.map(entry => ({ type: entry.type, bytes: encoder.encode(entry.path) }));
+            let totalBytes = 0;
+            for (const entry of encoded) totalBytes += 5 + entry.bytes.length;
+            const dataPtr = _malloc(Math.max(1, totalBytes));
+            let offset = 0;
+            for (const entry of encoded) {
+                const length = entry.bytes.length;
+                HEAPU8[dataPtr + offset++] = entry.type;
+                HEAPU8[dataPtr + offset++] = length & 0xFF;
+                HEAPU8[dataPtr + offset++] = (length >>> 8) & 0xFF;
+                HEAPU8[dataPtr + offset++] = (length >>> 16) & 0xFF;
+                HEAPU8[dataPtr + offset++] = (length >>> 24) & 0xFF;
+                HEAPU8.set(entry.bytes, dataPtr + offset);
+                offset += length;
+            }
+            const branchPtr = allocateText(branch);
+            Module._OnGitHubFetchSucceeded(requestId, branchPtr, dataPtr, totalBytes);
+            _free(branchPtr);
+            _free(dataPtr);
+        } catch (error) {
+            const message = error && error.message
+                ? error.message
+                : "An unexpected error occurred while loading this repository.";
+            reportFailure(message);
+        }
+    })();
+});
+
+void AddLoadedGitHubRepository(const std::string& owner,
+                               const std::string& name,
+                               const std::string& branch,
+                               const std::vector<GitHubTreeEntry>& entries) {
     const float x = (repositories.size() % 2 == 0 ? -1.0f : 1.0f) *
                     (650.0f + 180.0f * static_cast<float>(repositories.size() / 2));
-    repositories.push_back(std::make_unique<RepositoryInstance>(
-        CreateDummyRepository(owner, name), Vector2{x, 0.0f}));
+    Graph graph = BuildGitHubRepositoryGraph(owner, name, branch, entries);
+    repositories.push_back(std::make_unique<RepositoryInstance>(std::move(graph), Vector2{x, 0.0f}));
     repositoryOwners.push_back(owner);
     repositoryNames.push_back(name);
     selectedRepositoryIndex = static_cast<int>(repositories.size()) - 1;
@@ -2358,7 +2634,99 @@ void AddDummyRepositoryFromInput() {
     autoCameraZoomActive = false;
     repositoryUrlInput.clear();
     repositoryInputError.clear();
+    repositoryFetchInProgress = false;
     repositoryPopup = RepositoryPopup::None;
+    needsRedraw = true;
+}
+
+extern "C" {
+EMSCRIPTEN_KEEPALIVE void OnGitHubFetchFailed(int requestId, const char* message) {
+    if (requestId != repositoryFetchRequestId) return;
+    repositoryFetchInProgress = false;
+    repositoryInputError = message && *message
+        ? message : "GitHub could not load this repository.";
+    needsRedraw = true;
+}
+
+EMSCRIPTEN_KEEPALIVE void OnGitHubFetchSucceeded(int requestId,
+                                                 const char* branch,
+                                                 const unsigned char* data,
+                                                 int dataLength) {
+    if (requestId != repositoryFetchRequestId || !repositoryFetchInProgress) return;
+    if (!branch || dataLength < 0 || (dataLength > 0 && !data)) {
+        repositoryFetchInProgress = false;
+        repositoryInputError = "GitHub returned an invalid repository tree.";
+        needsRedraw = true;
+        return;
+    }
+
+    std::vector<GitHubTreeEntry> entries;
+    int offset = 0;
+    while (offset < dataLength) {
+        if (dataLength - offset < 5) {
+            repositoryFetchInProgress = false;
+            repositoryInputError = "GitHub returned an incomplete repository tree.";
+            needsRedraw = true;
+            return;
+        }
+        const unsigned char type = data[offset++];
+        const std::uint32_t pathLength =
+            static_cast<std::uint32_t>(data[offset]) |
+            (static_cast<std::uint32_t>(data[offset + 1]) << 8) |
+            (static_cast<std::uint32_t>(data[offset + 2]) << 16) |
+            (static_cast<std::uint32_t>(data[offset + 3]) << 24);
+        offset += 4;
+        if (pathLength > static_cast<std::uint32_t>(dataLength - offset)) {
+            repositoryFetchInProgress = false;
+            repositoryInputError = "GitHub returned a malformed repository tree.";
+            needsRedraw = true;
+            return;
+        }
+        if (type == 1 || type == 2) {
+            entries.push_back({
+                std::string(reinterpret_cast<const char*>(data + offset), pathLength),
+                type == 1
+            });
+        }
+        offset += static_cast<int>(pathLength);
+    }
+
+    AddLoadedGitHubRepository(pendingRepositoryOwner, pendingRepositoryName,
+                              branch, entries);
+    pendingRepositoryOwner.clear();
+    pendingRepositoryName.clear();
+}
+}
+
+void StartGitHubRepositoryFetch() {
+    if (repositoryFetchInProgress) return;
+
+    std::string owner, name;
+    if (!ParseGitHubRepositoryUrl(repositoryUrlInput, owner, name)) {
+        repositoryInputError = "Enter a valid github.com/owner/repository URL.";
+        needsRedraw = true;
+        return;
+    }
+
+    const std::string normalizedOwner = LowerAscii(owner);
+    const std::string normalizedName = LowerAscii(name);
+    for (std::size_t i = 0; i < repositoryNames.size(); ++i) {
+        if (LowerAscii(repositoryOwners[i]) == normalizedOwner &&
+            LowerAscii(repositoryNames[i]) == normalizedName) {
+            repositoryInputError = "This repository is already loaded.";
+            needsRedraw = true;
+            return;
+        }
+    }
+
+    pendingRepositoryOwner = owner;
+    pendingRepositoryName = name;
+    repositoryInputError.clear();
+    repositoryFetchInProgress = true;
+    ++repositoryFetchRequestId;
+    if (repositoryFetchRequestId <= 0) repositoryFetchRequestId = 1;
+    const int requestId = repositoryFetchRequestId;
+    FetchGitHubRepository(owner.c_str(), name.c_str(), requestId);
     needsRedraw = true;
 }
 
@@ -2388,7 +2756,7 @@ void RemoveSelectedRepository() {
     needsRedraw = true;
 }
 
-void UpdateRepositoryTextInput(const Rectangle& inputRect, bool visible) {
+void UpdateRepositoryTextInput(const Rectangle& inputRect, bool visible, bool disabled = false) {
     // A real HTML input supplies native caret, mouse selection, keyboard editing,
     // and the browser's right-click paste menu while the canvas draws its frame.
     EM_ASM({
@@ -2447,8 +2815,10 @@ void UpdateRepositoryTextInput(const Rectangle& inputRect, bool visible) {
         const visible = $0;
         if (!visible) {
             input.style.display = "none";
+            input.disabled = false;
             return;
         }
+        input.disabled = !!$6;
         const rect = canvas.getBoundingClientRect();
         const sx = rect.width / canvas.width;
         const sy = rect.height / canvas.height;
@@ -2465,7 +2835,7 @@ void UpdateRepositoryTextInput(const Rectangle& inputRect, bool visible) {
             input.setSelectionRange(input.value.length, input.value.length);
             window.__repositoryInputShouldFocus = false;
         }
-    }, visible ? 1 : 0, inputRect.x, inputRect.y, inputRect.width, inputRect.height, repositoryUrlInput.c_str());
+    }, visible ? 1 : 0, inputRect.x, inputRect.y, inputRect.width, inputRect.height, repositoryUrlInput.c_str(), disabled ? 1 : 0);
 
     if (!visible) return;
     const int valuePtr = EM_ASM_INT({
@@ -2564,6 +2934,11 @@ void UpdateRepositoryUI() {
     Rectangle panel{(GetScreenWidth() - panelWidth) * 0.5f,
                     (GetScreenHeight() - panelHeight) * 0.5f, panelWidth, panelHeight};
     if (clicked && !PointInRect(mouse, panel)) {
+        // Keep the loading dialog in place until the asynchronous fetch ends.
+        if (repositoryFetchInProgress) {
+            applyUiCursor();
+            return;
+        }
         repositoryPopup = RepositoryPopup::None;
         needsRedraw = true;
         applyUiCursor();
@@ -2571,16 +2946,21 @@ void UpdateRepositoryUI() {
     }
 
     const float left = panel.x + 24.0f;
-    const float right = panel.x + panel.width - 24.0f;
     if (repositoryPopup == RepositoryPopup::Add) {
         Rectangle input{panel.x + 24, panel.y + 94, panel.width - 48, 46};
-        UpdateRepositoryTextInput(input, true);
+        UpdateRepositoryTextInput(input, true, repositoryFetchInProgress);
         const bool submitFromInput = EM_ASM_INT({ const value = !!window.__repositorySubmit; window.__repositorySubmit = false; return value ? 1 : 0; });
         const bool escapeFromInput = EM_ASM_INT({ const value = !!window.__repositoryEscape; window.__repositoryEscape = false; return value ? 1 : 0; });
         if (escapeFromInput) { repositoryPopup = repositories.empty() ? RepositoryPopup::Add : RepositoryPopup::None; needsRedraw = true; applyUiCursor(); return; }
-        if (submitFromInput) { AddDummyRepositoryFromInput(); UpdateRepositoryTextInput(input, false); needsRedraw = true; applyUiCursor(); return; }
+        if (submitFromInput && !repositoryFetchInProgress) {
+            StartGitHubRepositoryFetch();
+            needsRedraw = true;
+            applyUiCursor();
+            return;
+        }
         Rectangle addRect{left, panel.y + panel.height - 62.0f, panel.width - 48.0f, 40.0f};
-        if (clicked && PointInRect(mouse, addRect)) AddDummyRepositoryFromInput();
+        if (clicked && PointInRect(mouse, addRect) && !repositoryFetchInProgress)
+            StartGitHubRepositoryFetch();
     } else if (repositoryPopup == RepositoryPopup::List) {
         float rowY = panel.y + 68.0f;
         for (std::size_t i = 0; i < repositories.size(); ++i) {
@@ -2664,14 +3044,21 @@ void DrawRepositoryUI() {
         DrawRectangleRounded(input, 0.12f, 8, surfaceColor);
         DrawRectangleRoundedLinesEx(input, 0.12f, 8, 1.0f, Color{91, 105, 126, 255});
         // Text, caret and selection are rendered by the native HTML input overlay.
-        if (!repositoryInputError.empty()) DrawScreenText(repositoryInputError.c_str(), {panel.x + 24, panel.y + 150}, 400, 12, Color{225, 145, 145, 255});
-        else DrawScreenText("Demo mode: creates a sample graph, not live data yet.", {panel.x + 24, panel.y + 151}, 400, 12, mutedColor);
+        if (repositoryFetchInProgress) {
+            DrawScreenText("Fetching repository data from GitHub...", {panel.x + 24, panel.y + 150}, 400, 12, mutedColor);
+        } else if (!repositoryInputError.empty()) {
+            DrawScreenText(repositoryInputError.c_str(), {panel.x + 24, panel.y + 150}, 400, 12, Color{225, 145, 145, 255});
+        } else {
+            DrawScreenText("Public repositories only. No login required.", {panel.x + 24, panel.y + 151}, 400, 12, mutedColor);
+        }
         Rectangle add{panel.x + 24, panel.y + panel.height - 62, panel.width - 48, 40};
         DrawRectangleRounded(add, 0.2f, 8, buttonFill(add));
         DrawRectangleRoundedLinesEx(add, 0.2f, 8, 1.0f, Color{75, 83, 96, 255});
-        DrawTextCentered("Add repository", add, 600, 15, RAYWHITE);
+        DrawTextCentered(repositoryFetchInProgress ? "Loading..." : "Add repository", add, 600, 15, RAYWHITE);
     } else if (repositoryPopup == RepositoryPopup::List) {
         DrawScreenText("Loaded repositories", {panel.x + 24, panel.y + 22}, 600, 21, RAYWHITE);
+        if (repositories.empty())
+            DrawScreenText("No repositories loaded yet.", {panel.x + 24, panel.y + 76}, 400, 13, mutedColor);
         float rowY = panel.y + 68.0f;
         for (std::size_t i = 0; i < repositories.size(); ++i) {
             Rectangle row{panel.x + 24, rowY, panel.width - 48, 46};
