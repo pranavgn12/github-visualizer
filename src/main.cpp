@@ -1769,6 +1769,20 @@ void DrawLayoutEdge(Vector2 start, Vector2 end,
 // result is constrained for readable white text.
 Color GetBranchColor(const Graph& graph, const GraphNode* node)
 {
+    // Directories use a darker, subtly shifted version of their branch colour,
+    // while files retain the brighter shade for clear hierarchy.
+    auto styleDirectory = [](Color color) {
+        const float r = color.r;
+        const float g = color.g;
+        const float b = color.b;
+        color.r = static_cast<unsigned char>(std::clamp(
+            (0.90f * r + 0.06f * g + 0.04f * b) * 0.72f, 0.0f, 255.0f));
+        color.g = static_cast<unsigned char>(std::clamp(
+            (0.04f * r + 0.91f * g + 0.05f * b) * 0.72f, 0.0f, 255.0f));
+        color.b = static_cast<unsigned char>(std::clamp(
+            (0.03f * r + 0.10f * g + 0.87f * b) * 0.72f, 0.0f, 255.0f));
+        return color;
+    };
     if (!node) return Color{65, 150, 110, 255};
     if (node->IsRepository()) return Color{75, 125, 220, 255};
 
@@ -1807,7 +1821,7 @@ Color GetBranchColor(const Graph& graph, const GraphNode* node)
     // A file takes the exact shade of its containing directory.
     const GraphNode* shadeNode = node->IsFile() ? graph.GetNode(node->parentId) : node;
     if (!shadeNode || shadeNode->IsRepository() || shadeNode->id == branch->id)
-        return base;
+        return node->IsDirectory() ? styleDirectory(base) : base;
 
     const GraphNode* parent = graph.GetNode(shadeNode->parentId);
     if (!parent) return base;
@@ -1898,7 +1912,7 @@ Color GetBranchColor(const Graph& graph, const GraphNode* node)
         targetL -= 0.008f;
         result = hslToRgb(h, sat, targetL);
     }
-    return result;
+    return node->IsDirectory() ? styleDirectory(result) : result;
 }
 
 // A restrained white mix makes the node/edge's existing hue look brighter
@@ -2026,8 +2040,13 @@ void DrawGraphShapes()
             Rectangle rect{center.x-width*0.5f,center.y-height*0.5f,width,height};
             if (!IntersectsViewport(rect.x, rect.y, rect.width, rect.height, view)) continue;
             if (node->IsFile() && width*camera.zoom < 2.5f) continue;
-            DrawRectangleRounded(rect,node->IsFile()?0.5f:0.25f,
-                                 GetCornerSegments(height*camera.zoom),fill);
+            if (node->IsFile()) {
+                DrawRectangleRec(rect, fill);
+            } else {
+                const float roundness = node->IsDirectory() ? 1.0f : 0.5f;
+                DrawRectangleRounded(rect, roundness,
+                                     GetCornerSegments(height * camera.zoom), fill);
+            }
         }
 
         // Destination hint for the one directory the user clicked:
@@ -2042,7 +2061,7 @@ void DrawGraphShapes()
 
             const float width = layout->width;
             const float height = layout->height;
-            const float roundness = 0.25f;
+            const float roundness = 1.0f;
             const Vector2 targetCenter{
                 animation.target.x + repo.origin.x,
                 animation.target.y + repo.origin.y
@@ -2108,22 +2127,32 @@ void DrawGraphShapes()
             const float height = nodeLayout->height * scale;
             Vector2 center{local.x + repo.origin.x, local.y + repo.origin.y};
             Rectangle rect{center.x-width*0.5f, center.y-height*0.5f, width, height};
-            const float roundness = node->IsFile() ? 0.5f : 0.25f;
+            const float roundness = node->IsFile() ? 0.0f : 1.0f;
             if (hovered && alpha > 0.95f) {
                 Color outline = darken(base, 0.38f);
                 if (node->IsRepository()) DrawCircleSector(center, width*0.5f+4, 0.0f, 360.0f,
                     GetCircleSegments((width*0.5f+4)*camera.zoom), outline);
-                else { Rectangle r=rect; r.x-=3; r.y-=3; r.width+=6; r.height+=6;
-                    DrawRectangleRounded(r,roundness,GetCornerSegments(height*camera.zoom),outline); }
+                else {
+                    Rectangle r = rect; r.x -= 3; r.y -= 3; r.width += 6; r.height += 6;
+                    if (node->IsFile()) DrawRectangleRec(r, outline);
+                    else DrawRectangleRounded(r, roundness,
+                        GetCornerSegments(height * camera.zoom), outline);
+                }
             }
             base = BrightenForMovement(base, animation != repo.animations.end()
                 ? GetMovementHighlight(animation->second) : 0.0f);
             Color fill = pressed ? darken(base, 0.42f) : base;
             // At extreme zoom-out, tiny file nodes add clutter without useful detail.
             if (node->IsFile() && width * camera.zoom < 2.5f) continue;
-            if (node->IsRepository()) DrawCircleSector(center, width*0.5f, 0.0f, 360.0f,
-                GetCircleSegments(width*0.5f*camera.zoom), fill);
-            else DrawRectangleRounded(rect,roundness,GetCornerSegments(height*camera.zoom),fill);
+            if (node->IsRepository()) {
+                DrawCircleSector(center, width * 0.5f, 0.0f, 360.0f,
+                    GetCircleSegments(width * 0.5f * camera.zoom), fill);
+            } else if (node->IsFile()) {
+                DrawRectangleRec(rect, fill);
+            } else {
+                DrawRectangleRounded(rect, roundness,
+                    GetCornerSegments(height * camera.zoom), fill);
+            }
         }
     }
 }
