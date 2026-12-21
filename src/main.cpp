@@ -329,48 +329,34 @@ bool UpdateRepositoryDragSpring(RepositoryInstance& repo, float deltaTime,
 {
     if (!repo.dragSpringActive) return false;
 
-    constexpr float DRAG_STIFFNESS = 150.0f;
-    constexpr float DRAG_DAMPING = 19.0f;
+    // Exponential ease-out: large movement when far from the target,
+    // progressively smaller movement as the repository approaches it.
+    constexpr float DRAG_RESPONSE = 12.0f;
     constexpr float POSITION_EPSILON = 0.08f;
-    constexpr float VELOCITY_EPSILON = 0.12f;
-    constexpr float FIXED_STEP = 1.0f / 120.0f;
 
-    float remaining = std::clamp(deltaTime, 0.0f, 1.0f / 20.0f);
-    while (remaining > 0.0f) {
-        const float dt = std::min(remaining, FIXED_STEP);
-        remaining -= dt;
+    const float dt = std::clamp(deltaTime, 0.0f, 1.0f / 20.0f);
+    const float alpha = 1.0f - std::exp(-DRAG_RESPONSE * dt);
 
-        const Vector2 displacement{
-            repo.dragTargetOrigin.x - repo.origin.x,
-            repo.dragTargetOrigin.y - repo.origin.y
-        };
+    const Vector2 displacement{
+        repo.dragTargetOrigin.x - repo.origin.x,
+        repo.dragTargetOrigin.y - repo.origin.y
+    };
 
-        const Vector2 acceleration{
-            DRAG_STIFFNESS * displacement.x - DRAG_DAMPING * repo.dragVelocity.x,
-            DRAG_STIFFNESS * displacement.y - DRAG_DAMPING * repo.dragVelocity.y
-        };
+    const Vector2 movement{
+        displacement.x * alpha,
+        displacement.y * alpha
+    };
 
-        repo.dragVelocity.x += acceleration.x * dt;
-        repo.dragVelocity.y += acceleration.y * dt;
+    repo.origin.x += movement.x;
+    repo.origin.y += movement.y;
 
-        const Vector2 movement{
-            repo.dragVelocity.x * dt,
-            repo.dragVelocity.y * dt
-        };
-
-        repo.origin.x += movement.x;
-        repo.origin.y += movement.y;
-
-        if (applyDragDisplacement)
-            ApplyRepositoryDragDisplacement(repo, movement, draggedNodeId);
-    }
+    if (applyDragDisplacement)
+        ApplyRepositoryDragDisplacement(repo, movement, draggedNodeId);
 
     const float dx = repo.dragTargetOrigin.x - repo.origin.x;
     const float dy = repo.dragTargetOrigin.y - repo.origin.y;
     if (std::fabs(dx) < POSITION_EPSILON &&
-        std::fabs(dy) < POSITION_EPSILON &&
-        std::fabs(repo.dragVelocity.x) < VELOCITY_EPSILON &&
-        std::fabs(repo.dragVelocity.y) < VELOCITY_EPSILON) {
+        std::fabs(dy) < POSITION_EPSILON) {
         repo.origin = repo.dragTargetOrigin;
     repo.dragVelocity = {0, 0};
     repo.dragSpringActive = false;
