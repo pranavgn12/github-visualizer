@@ -1537,6 +1537,62 @@ void DrawBackgroundDots()
 // GRAPH SHAPES
 // ============================================================
 
+void DrawLayoutEdge(Vector2 start, Vector2 end,
+                    const NodeLayout& layout,
+                    float thickness, Color color)
+{
+    const float dx = end.x - start.x;
+    const float dy = end.y - start.y;
+    const float length = std::hypot(dx, dy);
+    const Vector2 normal = length > 0.001f
+        ? Vector2{-dy / length, dx / length}
+        : Vector2{0.0f, 0.0f};
+
+    if (!layout.edgeRoute.empty()) {
+        // Route points are stored relative to the edge's own coordinate frame,
+        // so they follow the animated endpoints without recomputing the route.
+        Vector2 previous = start;
+        for (const EdgeRoutePoint& routePoint : layout.edgeRoute) {
+            const Vector2 point{
+                start.x + dx * routePoint.along + normal.x * routePoint.offset,
+                start.y + dy * routePoint.along + normal.y * routePoint.offset
+            };
+            DrawLineEx(previous, point, thickness, color);
+            previous = point;
+        }
+        DrawLineEx(previous, end, thickness, color);
+        return;
+    }
+
+    if (!layout.hasEdgeBend) {
+        DrawLineEx(start, end, thickness, color);
+        return;
+    }
+
+    // The bend is stored relative to the edge midpoint, so it continues to
+    // behave naturally while the two endpoint nodes are being animated.
+    const Vector2 control{
+        (start.x + end.x) * 0.5f + layout.edgeBend.x,
+        (start.y + end.y) * 0.5f + layout.edgeBend.y
+    };
+
+    constexpr int segments = 20;
+    Vector2 previous = start;
+    for (int i = 1; i <= segments; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(segments);
+        const float inverse = 1.0f - t;
+        const float a = inverse * inverse;
+        const float b = 2.0f * inverse * t;
+        const float c = t * t;
+        const Vector2 point{
+            a * start.x + b * control.x + c * end.x,
+            a * start.y + b * control.y + c * end.y
+        };
+        DrawLineEx(previous, point, thickness, color);
+        previous = point;
+    }
+}
+
 void DrawGraphShapes()
 {
     const bool leftHeld = (ReadBrowserMouseInput().buttons & LEFT_BUTTON_MASK) != 0;
@@ -1555,10 +1611,37 @@ void DrawGraphShapes()
 
             Vector2 childLocal = GetCurrentNodePosition(repo, id);
             Vector2 parentLocal = GetCurrentNodePosition(repo, node->parentId);
-            const float minX = std::min(childLocal.x, parentLocal.x) + repo.origin.x;
-            const float minY = std::min(childLocal.y, parentLocal.y) + repo.origin.y;
-            const float maxX = std::max(childLocal.x, parentLocal.x) + repo.origin.x;
-            const float maxY = std::max(childLocal.y, parentLocal.y) + repo.origin.y;
+            const Vector2 startWorld{parentLocal.x + repo.origin.x, parentLocal.y + repo.origin.y};
+            const Vector2 endWorld{childLocal.x + repo.origin.x, childLocal.y + repo.origin.y};
+            const float edgeDx = endWorld.x - startWorld.x;
+            const float edgeDy = endWorld.y - startWorld.y;
+            const float edgeLength = std::hypot(edgeDx, edgeDy);
+            const Vector2 edgeNormal = edgeLength > 0.001f
+                ? Vector2{-edgeDy / edgeLength, edgeDx / edgeLength}
+                : Vector2{0.0f, 0.0f};
+            float minX = std::min(startWorld.x, endWorld.x);
+            float minY = std::min(startWorld.y, endWorld.y);
+            float maxX = std::max(startWorld.x, endWorld.x);
+            float maxY = std::max(startWorld.y, endWorld.y);
+            auto includeEdgePoint = [&](Vector2 point) {
+                minX = std::min(minX, point.x);
+                minY = std::min(minY, point.y);
+                maxX = std::max(maxX, point.x);
+                maxY = std::max(maxY, point.y);
+            };
+            if (!nodeLayout.edgeRoute.empty()) {
+                for (const EdgeRoutePoint& routePoint : nodeLayout.edgeRoute) {
+                    includeEdgePoint({
+                        startWorld.x + edgeDx * routePoint.along + edgeNormal.x * routePoint.offset,
+                        startWorld.y + edgeDy * routePoint.along + edgeNormal.y * routePoint.offset
+                    });
+                }
+            } else if (nodeLayout.hasEdgeBend) {
+                includeEdgePoint({
+                    (startWorld.x + endWorld.x) * 0.5f + nodeLayout.edgeBend.x,
+                    (startWorld.y + endWorld.y) * 0.5f + nodeLayout.edgeBend.y
+                });
+            }
             if (!IntersectsViewport(minX - 3.0f, minY - 3.0f,
                 maxX - minX + 6.0f, maxY - minY + 6.0f, view)) continue;
             float alpha = 1.0f;
@@ -1567,9 +1650,8 @@ void DrawGraphShapes()
             auto parentAnimation = repo.animations.find(node->parentId);
             if (parentAnimation != repo.animations.end()) alpha = std::min(alpha, parentAnimation->second.alpha);
             Color edgeColor{100, 110, 130, (unsigned char)(alpha * 210.0f)};
-            DrawLineEx({parentLocal.x + repo.origin.x, parentLocal.y + repo.origin.y},
-                       {childLocal.x + repo.origin.x, childLocal.y + repo.origin.y},
-                       node->IsDirectory() ? 3.0f : 2.0f, edgeColor);
+            DrawLayoutEdge(startWorld, endWorld, nodeLayout,
+                           node->IsDirectory() ? 3.0f : 2.0f, edgeColor);
         }
 
         // Edges for nodes currently travelling back into a collapsing parent.

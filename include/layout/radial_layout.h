@@ -18,6 +18,14 @@ struct RadialLayoutConfig {
     float fileHeight = 34.0f;
 
     float angularPadding = 0.035f;
+
+    // World-space clearances used by the collision-aware ring optimizer.
+    float nodeClearance = 22.0f;
+    float edgeClearance = 7.0f;
+
+    // Per-child adjustments are deliberately bounded so the tree stays compact.
+    float maxEdgeLengthAdjustment = 72.0f;
+    float maxEdgeAngularAdjustment = 0.48f;
 };
 
 class RadialLayout {
