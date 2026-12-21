@@ -141,7 +141,6 @@ struct ChildPlacement {
     float minimumRadius = 0.0f;
     float baseRadius = 0.0f;
     float defaultEdgeLength = 0.0f;
-    float maxEdgeLength = 0.0f;
     bool hasExpandedSubtree = false;
     float angle = 0.0f;
     float radius = 0.0f;
@@ -208,21 +207,6 @@ float EstimateSubtreeHalfArc(
     return result;
 }
 
-float MaximumRadiusOnRay(LayoutPoint parentCenter, float angle, float maxDistance) {
-    if (maxDistance <= 0.0f) return 0.0f;
-
-    const float ux = std::cos(angle);
-    const float uy = std::sin(angle);
-    const float projection = parentCenter.x * ux + parentCenter.y * uy;
-    const float parentSquared = parentCenter.x * parentCenter.x +
-        parentCenter.y * parentCenter.y;
-    const float discriminant = projection * projection -
-        (parentSquared - maxDistance * maxDistance);
-
-    if (discriminant < 0.0f) return 0.0f;
-    return std::max(0.0f, projection + std::sqrt(discriminant));
-}
-
 float CalculateRequiredGroupAngle(ExpandedParent& group,
                                   float ringRadius,
                                   float nodeClearance,
@@ -233,7 +217,6 @@ float CalculateRequiredGroupAngle(ExpandedParent& group,
         return 0.0f;
     }
 
-    const float stretchRatio = std::max(1.0f, config.maxBranchEdgeStretchRatio);
     const float targetHalfAngle = std::clamp(
         config.targetBranchSubtreeHalfAngle, 0.20f, 1.10f
     );
@@ -253,25 +236,13 @@ float CalculateRequiredGroupAngle(ExpandedParent& group,
                 group.radialDistance + group.boundRadius + child.boundRadius + nodeClearance
             );
 
-            const float childAngle = group.targetCenterAngle + child.localOffset;
-            const float defaultEdgeLength = Distance(
-                group.center, PolarPoint(child.baseRadius, childAngle)
-            );
-
             child.layoutRadius = child.baseRadius;
             if (child.hasExpandedSubtree) {
-                const float edgeLimit = defaultEdgeLength * stretchRatio;
-                const float maximumRadius = MaximumRadiusOnRay(
-                    group.center, childAngle, edgeLimit
-                );
+                // No fixed incoming-edge stretch cap: give an expanded branch
+                // the radial room its estimated subtree footprint requires.
+                // The later collision pass can extend it further if necessary.
                 const float requiredRadius = child.subtreeHalfArc / targetSin;
-                if (maximumRadius >= child.baseRadius) {
-                    child.layoutRadius = std::clamp(
-                        std::max(child.baseRadius, requiredRadius),
-                        child.baseRadius,
-                        maximumRadius
-                    );
-                }
+                child.layoutRadius = std::max(child.baseRadius, requiredRadius);
             }
 
             child.halfAngle = HalfAngularExtent(
@@ -815,31 +786,8 @@ void RadialLayout::Calculate(const Graph& graph) {
                         PolarPoint(child.baseRadius, placement.baseAngle)
                     );
                     placement.defaultEdgeLength = baseEdgeLength;
-                    placement.maxEdgeLength = child.hasExpandedSubtree
-                        ? baseEdgeLength * std::max(1.0f, config.maxBranchEdgeStretchRatio)
-                        : std::numeric_limits<float>::infinity();
-
-                    // Reapply the exact edge cap using the final, packed angle.
-                    // Group packing may rotate a branch slightly from its
-                    // original direction, changing the maximum radial reach.
-                    if (child.hasExpandedSubtree) {
-                        const float maximumRadius = MaximumRadiusOnRay(
-                            parentLayout->center,
-                            placement.baseAngle,
-                            placement.maxEdgeLength
-                        );
-                        if (maximumRadius >= placement.minimumRadius) {
-                            placement.baseRadius = std::clamp(
-                                placement.baseRadius,
-                                placement.minimumRadius,
-                                maximumRadius
-                            );
-                        } else {
-                            placement.baseRadius = placement.minimumRadius;
-                        }
-                        placement.radius = placement.baseRadius;
-                        placement.center = PolarPoint(placement.baseRadius, placement.baseAngle);
-                    }
+                    // Expanded branches have no hard edge-length limit.
+                    // Ordinary nodes still use the compact base-ring placement.
                 }
                 placements.push_back(placement);
 
@@ -856,20 +804,19 @@ void RadialLayout::Calculate(const Graph& graph) {
         // alternatives only when the straight edge would pass through a node.
         const float maxRadialAdjustment = std::max(
             24.0f,
-            std::min(config.maxEdgeLengthAdjustment, config.ringSpacing * 0.35f)
+            std::min(config.maxEdgeLengthAdjustment, config.ringSpacing * 0.40f)
         );
-        const std::array<float, 21> angleOffsets = {
+        // Keep siblings in a visually coherent fan. The previous wide angle
+        // search let individual nodes drift by more than half a radian, which
+        // made branches look scattered even when they no longer overlapped.
+        // Prefer modest radial clearance first and only make small angular
+        // corrections when a straight edge or node collision requires it.
+        const std::array<float, 13> angleOffsets = {
             0.0f,
-            -0.03f, 0.03f, -0.06f, 0.06f,
-            -0.10f, 0.10f, -0.15f, 0.15f,
-            -0.20f, 0.20f, -0.27f, 0.27f,
-            -0.35f, 0.35f, -0.42f, 0.42f,
-            -0.48f, 0.48f, -0.55f, 0.55f
+            -0.025f, 0.025f, -0.05f, 0.05f,
+            -0.075f, 0.075f, -0.10f, 0.10f,
+            -0.125f, 0.125f, -0.15f, 0.15f
         };
-        const std::array<float, 7> radiusOffsets = {
-            0.0f, -24.0f, 24.0f, -48.0f, 48.0f, -72.0f, 72.0f
-        };
-
         std::vector<LayoutPoint> chosenCenters(placements.size());
         std::vector<bool> chosen(placements.size(), false);
 
@@ -964,17 +911,14 @@ void RadialLayout::Calculate(const Graph& graph) {
             auto evaluateCandidate = [&](float angle, float radius) {
                 Candidate candidate;
                 candidate.angle = NormalizeAngle(angle);
+                const float radialSearchLimit = placement.hasExpandedSubtree
+                    ? std::max(placement.baseRadius + 6000.0f, placement.baseRadius * 9.0f)
+                    : placement.baseRadius + maxRadialAdjustment;
                 candidate.radius = std::clamp(
-                    radius,
-                    placement.minimumRadius,
-                    placement.baseRadius + maxRadialAdjustment
+                    radius, placement.minimumRadius, radialSearchLimit
                 );
                 candidate.center = PolarPoint(candidate.radius, candidate.angle);
 
-                if (placement.hasExpandedSubtree &&
-                    Distance(parentCenter, candidate.center) > placement.maxEdgeLength + 0.01f) {
-                    return candidate;
-                }
                 if (overlapsAnyNode(candidate.center, index, true)) return candidate;
 
                 candidate.edgeHits = countEdgeHits(candidate.center, index, true);
@@ -985,39 +929,48 @@ void RadialLayout::Calculate(const Graph& graph) {
 
                 // Strongly prefer keeping children aligned with their parent.
                 // Small radial changes are cheaper than large angular swings.
-                candidate.cost = angleChange * angleChange * 1500.0f +
-                    radialChange * radialChange * 0.0025f +
+                candidate.cost = angleChange * angleChange * 5200.0f +
+                    radialChange * radialChange * 0.0030f +
                     edgeChange * edgeChange * 0.0015f +
-                    static_cast<float>(candidate.edgeHits) * 100000.0f;
+                    static_cast<float>(candidate.edgeHits) * 1.0e12f;
                 candidate.valid = true;
                 return candidate;
             };
 
             best = evaluateCandidate(placement.baseAngle, preferredRadius);
-            // Preserve the compact, evenly packed ring for collapsed nodes.
-            // Only an expanded branch root is allowed to change its incoming
-            // edge to improve a clear line; ordinary edges use the gentle curve
-            // fallback instead of pushing unrelated collapsed nodes outward.
+            // If the preferred position collides, search nearby angles first
+            // and progressively longer radial distances. Expanded branch roots
+            // have no fixed stretch limit: keep moving outward until a clear
+            // straight edge and collision-free destination are found.
             if (!best.valid || best.edgeHits > 0) {
+                const float radialStep = 24.0f;
+                const float searchLimit = placement.hasExpandedSubtree
+                    ? 100000.0f // Numerical safety bound, not a design stretch ratio.
+                    : placement.baseRadius + maxRadialAdjustment;
+
                 for (float angleOffset : angleOffsets) {
                     if (std::fabs(angleOffset) > config.maxEdgeAngularAdjustment + Epsilon)
                         continue;
-                    for (float radiusOffset : radiusOffsets) {
-                        const float candidateAngle = placement.baseAngle + angleOffset;
-                        const float candidateRadius = std::clamp(
-                            preferredRadius + radiusOffset,
-                            placement.minimumRadius,
-                            placement.baseRadius + maxRadialAdjustment
+
+                    // Test the current radius, then expand the incoming edge
+                    // in small increments. Stop at the first clear candidate
+                    // for this angle; later angles are compared by movement cost.
+                    float radius = preferredRadius;
+                    while (radius <= searchLimit) {
+                        Candidate candidate = evaluateCandidate(
+                            placement.baseAngle + angleOffset, radius
                         );
-                        Candidate candidate = evaluateCandidate(candidateAngle, candidateRadius);
-                        if (!candidate.valid) continue;
-                        if (!best.valid || candidate.cost < best.cost) best = candidate;
+                        if (candidate.valid) {
+                            if (!best.valid || candidate.cost < best.cost) best = candidate;
+                            if (candidate.edgeHits == 0) break;
+                        }
+                        radius += std::max(radialStep, radius * 0.04f);
                     }
                 }
             }
 
-            // The precomputed branch-specific position is the deterministic
-            // fallback. It already respects the incoming-edge stretch cap.
+            // Deterministic fallback: retain the precomputed branch position
+            // if every searched position is obstructed.
             if (!best.valid) {
                 best.angle = placement.baseAngle;
                 best.radius = placement.baseRadius;
@@ -1051,47 +1004,17 @@ void RadialLayout::Calculate(const Graph& graph) {
             layouts[child->id] = layout;
         }
 
-        // Check the complete visible scene, not only the two adjacent rings.
-        // If a straight connection crosses any unrelated node, store the
-        // smallest quadratic bend that clears the obstruction.
+        // Edges are deliberately always straight. Collision avoidance belongs
+        // in node placement and ring sizing, not in per-edge curve routing.
+        // This keeps the graph visually clean and prevents neighbouring edges
+        // from acquiring unrelated bends that make branches look tangled.
         for (const ChildPlacement& placement : placements) {
-            NodeLayout* childLayout = nullptr;
             auto childIt = layouts.find(placement.id);
-            if (childIt != layouts.end()) childLayout = &childIt->second;
-            const NodeLayout* parentLayout = GetLayout(placement.parentId);
-            if (!childLayout || !parentLayout) continue;
-
-            childLayout->edgeBend = FindEdgeBend(
-                parentLayout->center,
-                childLayout->center,
-                placement.parentId,
-                placement.id,
-                graph,
-                layouts,
-                config.edgeClearance,
-                config.ringSpacing
-            );
-            const LayoutPoint midpoint{
-                (parentLayout->center.x + childLayout->center.x) * 0.5f,
-                (parentLayout->center.y + childLayout->center.y) * 0.5f
-            };
-            const LayoutPoint control{
-                midpoint.x + childLayout->edgeBend.x,
-                midpoint.y + childLayout->edgeBend.y
-            };
-            const CurveScore bendScore = ScoreEdgeCurve(
-                parentLayout->center, childLayout->center, control,
-                placement.parentId, placement.id, graph, layouts, config.edgeClearance
-            );
-            childLayout->hasEdgeBend =
-                std::fabs(childLayout->edgeBend.x) + std::fabs(childLayout->edgeBend.y) > 0.5f &&
-                bendScore.hitCount == 0;
-
-            // Keep edge geometry to a single smooth quadratic. Multi-waypoint
-            // visibility routes tended to produce sharp direction changes and
-            // visually strange bends. The layout's radial growth should make
-            // room first; this curve is only a restrained local fallback.
-            childLayout->edgeRoute.clear();
+            if (childIt == layouts.end()) continue;
+            NodeLayout& childLayout = childIt->second;
+            childLayout.edgeBend = {};
+            childLayout.hasEdgeBend = false;
+            childLayout.edgeRoute.clear();
         }
 
         parents = std::move(nextParents);

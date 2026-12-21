@@ -27,12 +27,11 @@ struct RadialLayoutConfig {
     float edgeClearance = 7.0f;
 
     // Local obstacle-avoidance adjustments remain small.
-    float maxEdgeLengthAdjustment = 72.0f;
-    float maxEdgeAngularAdjustment = 0.48f;
+    float maxEdgeLengthAdjustment = 120.0f;
+    float maxEdgeAngularAdjustment = 0.16f;
 
-    // An expanded directory may lengthen only its own incoming branch edge.
-    // The limit is relative to that edge's unexpanded/base length.
-    float maxBranchEdgeStretchRatio = 1.6f;
+    // Expanded branch edges are not hard-capped. The collision-aware layout
+    // may extend them as far as needed to find a clean placement.
 
     // Target half-angle used when estimating how far an expanded branch root
     // should move outward to give its descendants a useful working region.
