@@ -23,6 +23,9 @@ Instead of browsing a repository as a conventional file tree, the project presen
 - **GitHub REST API** — retrieves public repository metadata and its Git tree.
 - **HTML / JavaScript** — browser integration, GitHub API requests, and the WebAssembly runtime.
 
+<img width="1536" height="1024" alt="GitHub Visualizer Build Pipeline" src="https://github.com/user-attachments/assets/e39c4c4c-6033-45c1-b396-728f27efe0cb" />
+
+
 ## Getting Started
 
 ### Prerequisites
