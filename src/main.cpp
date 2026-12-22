@@ -146,6 +146,20 @@ constexpr float CLICK_DRAG_THRESHOLD = 5.0f;
 
 NodeHandle GetNodeAtPosition(Vector2 mouseWorld);
 
+// Open a validated GitHub page from a graph interaction. Keep this bridge
+// declared before the mouse handler functions that call it.
+EM_JS(void, OpenGitHubUrl, (const char* urlPtr, int newTab), {
+    const url = UTF8ToString(urlPtr);
+    // Avoid regex literals here: the C preprocessor can interpret `//` in
+    // JavaScript regex syntax as the start of a comment inside EM_JS.
+    if (!url || url.toLowerCase().indexOf("https://github.com/") !== 0) return;
+    if (newTab) {
+        window.open(url, "_blank", "noopener,noreferrer");
+    } else {
+        window.location.assign(url);
+    }
+});
+
 void InitializeGraph()
 {
     // Start with an empty workspace. The startup Add popup asks the user for
@@ -1363,8 +1377,19 @@ void UpdateCamera()
     }
 
     if (middlePressed && !draggingCanvas && !draggingRepository) {
-        draggingCanvas = true;
-        previousMousePosition = mouse;
+        // Middle-clicking a graph node opens its corresponding GitHub page
+        // in a new tab. Middle-clicking empty canvas retains the pan gesture.
+        const NodeHandle middleNode = GetNodeAtPosition(mouseWorld);
+        if (middleNode.IsValid()) {
+            const GraphNode* node =
+                repositories[middleNode.repositoryIndex]->graph.GetNode(middleNode.nodeId);
+            if (node && !node->url.empty()) {
+                OpenGitHubUrl(node->url.c_str(), 1);
+            }
+        } else {
+            draggingCanvas = true;
+            previousMousePosition = mouse;
+        }
     }
 
     if (pressedNode.IsValid() && leftHeld) {
@@ -2642,6 +2667,8 @@ EM_JS(void, FetchGitHubRepository, (const char* ownerPtr, const char* repoPtr, i
         }
     })();
 });
+
+
 
 void AddLoadedGitHubRepository(const std::string& owner,
                                const std::string& name,
