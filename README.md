@@ -4,6 +4,9 @@ An interactive, WebAssembly-powered visualizer for exploring the directory and f
 
 Instead of browsing a repository as a conventional file tree, the project presents its structure as an interactive radial graph. Repository, directory, and file nodes are arranged spatially, making it possible to explore large hierarchies by zooming, panning, and expanding branches.
 
+https://github.com/user-attachments/assets/8d4047e4-131a-49e6-b321-be395cbcce09
+
+
 ## Features
 
 - **Radial repository layout** — directory and file nodes are arranged around their parent nodes in a hierarchical, radial layout.
