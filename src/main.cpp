@@ -3327,7 +3327,7 @@ int main()
     };
 
     camera.rotation = 0.0f;
-    camera.zoom = 0.55f;
+    camera.zoom = 1.0f;
 
     // Preload the configured default repository on every fresh app start.
     // The startup Add popup remains visible as a loading/error dialog until
