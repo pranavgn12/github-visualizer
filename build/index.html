@@ -1,1 +1,414 @@
-<!doctypehtml><html lang=EN-us><head><meta charset=utf-8><meta content="text/html; charset=utf-8"http-equiv=Content-Type><title>raylib web game</title><meta content="GitHub Repository Visualizer"name=title><meta content="New raylib web videogame, developed using raylib videogames library"name=description><meta content="raylib, programming, examples, html5, C, C++, library, learn, games, videogames"name=keywords><meta content="width=device-width"name=viewport><meta content=website property=og:type><meta content="raylib web game"property=og:title><meta content=image/png property=og:image:type><meta content=https://www.raylib.com/common/raylib_logo.png property=og:image><meta content="New raylib web videogame, developed using raylib videogames library"property=og:image:alt><meta content="raylib - example"property=og:site_name><meta content=https://www.raylib.com/games.html property=og:url><meta content="New raylib web videogame, developed using raylib videogames library"property=og:description><meta content=summary_large_image name=twitter:card><meta content=@raysan5 name=twitter:site><meta content="raylib web game"name=twitter:title><meta content=https://www.raylib.com/common/raylib_logo.png name=twitter:image><meta content="New raylib web videogame, developed using raylib videogames library"name=twitter:image:alt><meta content=https://www.raylib.com/games.html name=twitter:url><meta content="New raylib web videogame, developed using raylib videogames library"name=twitter:description><link href=https://www.raylib.com/favicon.ico rel="shortcut icon"><style>body{margin:0;overflow:hidden;background-color:#000}canvas.emscripten{border:0 none;background-color:#000}body,html{margin:0;padding:0;width:100%;height:100%;overflow:hidden}canvas{display:block;width:100%;height:100%;outline:0}</style><script src=https://cdn.jsdelivr.net/gh/eligrey/FileSaver.js/dist/FileSaver.min.js></script><script>function saveFileFromMEMFSToDisk(e,a){var i,o=FS.readFile(e);i=new Blob([o.buffer],{type:"application/octet-binary"}),saveAs(i,a)}</script></head><body><canvas class=emscripten id=canvas oncontextmenu=event.preventDefault() tabindex=-1></canvas><p id=output><script>var Module={print:function(){var e=document.getElementById("output");return e&&(e.value=""),function(n){arguments.length>1&&(n=Array.prototype.slice.call(arguments).join(" ")),console.log(n),e&&(e.value+=n+"\n",e.scrollTop=e.scrollHeight)}}(),canvas:document.getElementById("canvas")}</script><script src=index.js async></script></body></html>
+<!doctype html>
+<html lang="en-us">
+<head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+    <title>GitHub Visualizer</title>
+    <meta name="title" content="GitHub Visualizer">
+    <meta name="description" content="Explore GitHub repositories as interactive radial graphs, built with C++, raylib, WebGL and WebAssembly.">
+    <meta name="keywords" content="GitHub, repository visualizer, raylib, WebGL, WebAssembly, C++, graph visualization">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="GitHub Visualizer">
+    <meta property="og:image:type" content="image/png">
+    <meta property="og:image" content="https://www.raylib.com/common/raylib_logo.png">
+    <meta property="og:image:alt" content="GitHub Visualizer">
+    <meta property="og:site_name" content="GitHub Visualizer">
+    <meta property="og:url" content="https://quirkly.me/github-visualizer/build">
+    <meta property="og:description" content="Explore GitHub repositories as interactive radial graphs.">
+
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="GitHub Visualizer">
+    <meta name="twitter:description" content="Explore GitHub repositories as interactive radial graphs.">
+
+    <link href="https://www.raylib.com/favicon.ico" rel="shortcut icon">
+
+    <style>
+        :root {
+            color-scheme: dark;
+            --page: #080a08;
+            --panel: #161c18;
+            --panel-raised: #12151b;
+            --line: #303832;
+            --text: #f0f2ef;
+            --muted: #b7bfba;
+            --accent: #174b86;
+            --accent-strong: #ffffff;
+        }
+
+        * { box-sizing: border-box; }
+
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #000;
+            font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        }
+
+        canvas.emscripten {
+            display: block;
+            width: 100%;
+            height: 100%;
+            border: 0;
+            outline: 0;
+            background: #000;
+        }
+
+        #output { display: none; }
+
+        /* Welcome overlay */
+        #welcome-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 1000;
+            display: grid;
+            place-items: center;
+            padding: 24px;
+            background: rgba(7, 9, 8, .88);
+            -webkit-backdrop-filter: blur(12px);
+            backdrop-filter: blur(12px);
+            opacity: 0;
+            visibility: visible;
+            transition: opacity 520ms ease;
+        }
+
+        #welcome-overlay.is-visible {
+            opacity: 1;
+        }
+
+        #welcome-overlay.is-closing {
+            opacity: 0;
+            visibility: hidden;
+            pointer-events: none;
+            transition: opacity 520ms ease, visibility 0s linear 520ms;
+        }
+
+        .welcome-card {
+            width: min(100%, 560px);
+            max-height: min(92vh, 790px);
+            overflow-y: auto;
+            color: var(--text);
+            background: var(--panel);
+            border: 1px solid var(--line);
+            border-radius: 16px;
+            box-shadow: 0 28px 90px rgba(0, 0, 0, .55);
+            padding: 25px;
+            transform-origin: center;
+            animation: welcome-pop-in 420ms ease-out both;
+        }
+
+        @keyframes welcome-pop-in {
+            from { opacity: 0; transform: translateY(12px) scale(.96); }
+            to { opacity: 1; transform: translateY(0) scale(1); }
+        }
+
+        #welcome-overlay.is-closing .welcome-card {
+            animation: welcome-pop-out 360ms ease-in both;
+        }
+
+        @keyframes welcome-pop-out {
+            from { opacity: 1; transform: translateY(0) scale(1); }
+            to { opacity: 0; transform: translateY(10px) scale(.94); }
+        }
+
+        .welcome-heading {
+            display: flex;
+            align-items: center;
+            gap: 13px;
+            margin-bottom: 17px;
+        }
+
+        .brand-mark {
+            display: grid;
+            place-items: center;
+            width: 38px;
+            height: 38px;
+            color: #ffffff;
+            background: var(--accent);
+            border-radius: 11px;
+        }
+
+        .brand-mark svg { width: 21px; height: 21px; }
+
+        .eyebrow {
+            margin: 0 0 9px;
+            color: #78aefc;
+            font-size: 11px;
+            font-weight: 750;
+            letter-spacing: .14em;
+            text-transform: uppercase;
+        }
+
+        h1 {
+            margin: 0;
+            max-width: 490px;
+            color: var(--text);
+            font-size: clamp(25px, 4.6vw, 34px);
+            line-height: 1.12;
+            letter-spacing: -.045em;
+        }
+
+        .intro {
+            margin: 0 0 22px;
+            max-width: 520px;
+            color: #c4ccc6;
+            font-size: 13px;
+            line-height: 1.5;
+            text-align: justify;
+        }
+
+        .section-heading {
+            margin: 0 0 12px;
+            color: #dfe6dc;
+            font-size: 12px;
+            font-weight: 700;
+            letter-spacing: .07em;
+            text-transform: uppercase;
+        }
+
+        .tech-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 9px;
+            margin-bottom: 23px;
+        }
+
+        .tech-item {
+            display: flex;
+            align-items: flex-start;
+            gap: 10px;
+            min-width: 0;
+            padding: 12px;
+            background: #1d241e;
+            border: 1px solid #2c372e;
+            border-radius: 11px;
+        }
+
+        .tech-icon {
+            display: grid;
+            place-items: center;
+            flex: 0 0 31px;
+            width: 31px;
+            height: 31px;
+            color: #ffffff;
+            background: #202936;
+            border: 1px solid #303c4c;
+            border-radius: 9px;
+        }
+
+        .tech-icon svg { width: 17px; height: 17px; }
+        .tech-name { margin: 1px 0 3px; color: #e8eee5; font-size: 12px; font-weight: 700; }
+        .tech-detail { margin: 0; color: #9eaa9e; font-size: 11px; line-height: 1.4; }
+
+        .controls {
+            display: grid;
+            gap: 2px;
+            margin-bottom: 18px;
+            padding: 5px 12px;
+            background: var(--panel-raised);
+            border: 1px solid #2b313a;
+            border-radius: 12px;
+        }
+
+        .control-row {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 9px 0;
+            border-bottom: 1px solid rgba(83, 91, 103, .32);
+        }
+
+        .control-row:last-child { border-bottom: 0; }
+
+        .control-icon {
+            display: grid;
+            place-items: center;
+            flex: 0 0 36px;
+            width: 36px;
+            height: 36px;
+            color: #ffffff;
+            background: #171d26;
+            border: 1px solid #303945;
+            border-radius: 9px;
+        }
+
+        .control-icon svg { width: 18px; height: 18px; }
+        .control-copy { min-width: 0; }
+        .control-action { margin: 0; color: #d7dde5; font-size: 15px; font-weight: 450; line-height: 1.35; }
+        .control-action strong { color: #e6eaf0; font-weight: 700; }
+
+        .welcome-footer {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding-top: 2px;
+            border-top: 0;
+        }
+
+        .footer-note {
+            margin: 0;
+            color: #98a498;
+            font-size: 11px;
+            line-height: 1.5;
+        }
+
+        .start-button {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 9px;
+            flex: 0 0 auto;
+            min-height: 50px;
+            min-width: 150px;
+            padding: 0 30px;
+            color: #ffffff;
+            background: var(--accent);
+            border: 0;
+            outline: none;
+            box-shadow: none;
+            border-radius: 999px;
+            font: inherit;
+            font-size: 16px;
+            font-weight: 750;
+            cursor: pointer;
+            transition: background .15s ease, transform .15s ease;
+        }
+
+        .start-button:hover { background: #205da9; transform: translateY(-1px); }
+        .start-button:active { transform: scale(.97); }
+        .start-button:focus,
+        .start-button:focus-visible { outline: none; box-shadow: none; }
+
+        @media (max-width: 520px) {
+            #welcome-overlay { padding: 12px; }
+            .welcome-card { padding: 20px; border-radius: 15px; max-height: 95vh; }
+            .welcome-heading { margin-bottom: 15px; }
+            .tech-grid { gap: 7px; }
+            .tech-item { padding: 9px; gap: 8px; }
+            .welcome-footer { align-items: center; }
+            .start-button { width: auto; }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
+        }
+    </style>
+</head>
+
+<body>
+    <!-- Intro is shown first; the WebAssembly app is loaded only after dismissal. -->
+    <section id="welcome-overlay" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
+        <div class="welcome-card">
+            <div class="welcome-heading">
+                <span class="brand-mark" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="2.2"/><circle cx="5" cy="6" r="1.5"/><circle cx="19" cy="6" r="1.5"/><circle cx="5" cy="18" r="1.5"/><circle cx="19" cy="18" r="1.5"/>
+                        <path d="m10.3 10.5-4.1-3.2m7.5 3.2 4.1-3.2m-7.5 6.2-4.1 3.2m7.5-3.2 4.1 3.2"/>
+                    </svg>
+                </span>
+                <h1 id="welcome-title">GitHub Repo, explored spatially.</h1>
+            </div>
+            <p class="intro">
+                It maps a repository’s directory and file structure into an interactive radial graph, using data from the GitHub REST API. Built in C++ with raylib, it is compiled to WebAssembly with Emscripten and rendered through WebGL.
+            </p>
+
+            <h2 class="section-heading">Controls</h2>
+            <div class="controls">
+                <div class="control-row">
+                    <span class="control-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M3 12h18M12 3l-3 3m3-3 3 3M21 12l-3-3m3 3-3 3M12 21l-3-3m3 3 3-3M3 12l3-3m-3 3 3 3"/></svg>
+                    </span>
+                    <div class="control-copy"><p class="control-action"><strong>Pan</strong> : Drag empty space</p></div>
+                </div>
+                <div class="control-row">
+                    <span class="control-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 8v8m-4-4h8"/></svg>
+                    </span>
+                    <div class="control-copy"><p class="control-action"><strong>Expand</strong> : Click a node</p></div>
+                </div>
+                <div class="control-row">
+                    <span class="control-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h6v6H5zM13 13h6v6h-6zM11 8h5a2 2 0 0 1 2 2v3M8 11v5a2 2 0 0 0 2 2h3"/></svg>
+                    </span>
+                    <div class="control-copy"><p class="control-action"><strong>Reposition repo</strong> : Drag any node</p></div>
+                </div>
+                <div class="control-row">
+                    <span class="control-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13 5h6v6m0-6-9 9"/><path d="M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/><path d="M12 12h.01"/></svg>
+                    </span>
+                    <div class="control-copy"><p class="control-action"><strong>Open node</strong> : Middle click node</p></div>
+                </div>
+            </div>
+
+            <div class="welcome-footer">
+                <button class="start-button" id="start-exploring" type="button">Explore</button>
+            </div>
+        </div>
+    </section>
+
+    <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1" aria-label="GitHub repository visualizer"></canvas>
+    <p id="output"></p>
+
+    <script>
+        // Trigger the overlay fade after its initial transparent state has painted.
+        const welcomeOverlay = document.getElementById("welcome-overlay");
+        requestAnimationFrame(() => {
+            requestAnimationFrame(() => welcomeOverlay.classList.add("is-visible"));
+        });
+
+        // Load the Emscripten application only after the visitor dismisses the intro.
+        let appStarted = false;
+
+        function startVisualizer() {
+            if (appStarted) return;
+            appStarted = true;
+
+            const overlay = document.getElementById("welcome-overlay");
+            overlay.classList.add("is-closing");
+
+            window.setTimeout(() => {
+                overlay.remove();
+            }, 540);
+
+            window.setTimeout(() => {
+                const output = document.getElementById("output");
+                const Module = {
+                    print: (function () {
+                        return function (message) {
+                            if (arguments.length > 1) {
+                                message = Array.prototype.slice.call(arguments).join(" ");
+                            }
+                            console.log(message);
+                            if (output) {
+                                output.value += message + "\n";
+                                output.scrollTop = output.scrollHeight;
+                            }
+                        };
+                    })(),
+                    canvas: document.getElementById("canvas")
+                };
+
+                // Keep Module global for the Emscripten-generated index.js.
+                window.Module = Module;
+
+                const script = document.createElement("script");
+                script.src = "index.js";
+                script.async = true;
+                script.onerror = () => console.error("Could not load index.js. Check that the file is present beside this HTML file.");
+                document.body.appendChild(script);
+            }, 540);
+        }
+
+        document.getElementById("start-exploring").addEventListener("click", startVisualizer);
+
+        // Escape provides a keyboard-friendly way to dismiss the intro.
+        document.addEventListener("keydown", (event) => {
+            if (event.key === "Escape" && !appStarted) startVisualizer();
+        });
+    </script>
+</body>
+</html>
