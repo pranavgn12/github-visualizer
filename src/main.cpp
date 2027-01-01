@@ -2349,6 +2349,8 @@ bool PointInRect(Vector2 point, Rectangle rect) {
     return CheckCollisionPointRec(point, rect);
 }
 
+std::string LowerAscii(std::string value);
+
 bool ParseGitHubRepositoryUrl(const std::string& input, std::string& owner, std::string& name) {
     std::string value = input;
     const auto first = value.find_first_not_of(" \t\r\n");
@@ -2356,15 +2358,23 @@ bool ParseGitHubRepositoryUrl(const std::string& input, std::string& owner, std:
     const auto last = value.find_last_not_of(" \t\r\n");
     value = value.substr(first, last - first + 1);
 
-    const std::string prefix = "https://github.com/";
-    const std::string httpPrefix = "http://github.com/";
-    const std::string shortPrefix = "github.com/";
-    const std::string wwwPrefix = "https://www.github.com/";
-    if (value.rfind(prefix, 0) == 0) value.erase(0, prefix.size());
-    else if (value.rfind(httpPrefix, 0) == 0) value.erase(0, httpPrefix.size());
-    else if (value.rfind(wwwPrefix, 0) == 0) value.erase(0, wwwPrefix.size());
-    else if (value.rfind(shortPrefix, 0) == 0) value.erase(0, shortPrefix.size());
-    else return false;
+    const std::string loweredValue = LowerAscii(value);
+    const std::string prefixes[] = {
+        "https://www.github.com/",
+        "http://www.github.com/",
+        "https://github.com/",
+        "http://github.com/",
+        "github.com/"
+    };
+    bool foundPrefix = false;
+    for (const std::string& prefix : prefixes) {
+        if (loweredValue.rfind(prefix, 0) == 0) {
+            value.erase(0, prefix.size());
+            foundPrefix = true;
+            break;
+        }
+    }
+    if (!foundPrefix) return false;
 
     // Accept a repository page URL as well as URLs with a branch/path suffix.
     const std::size_t query = value.find_first_of("?#");

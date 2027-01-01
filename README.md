@@ -134,6 +134,8 @@ Enter a repository URL such as:
 https://github.com/owner/repository
 ```
 
+The scheme and hostname are case-insensitive. URLs using `www.github.com`, `http://`, or the `github.com/owner/repository` shorthand are also accepted.
+
 The visualizer uses the GitHub REST API to retrieve the repository's default branch and Git tree. It currently loads **public repositories**; authentication and private repository access are not implemented.
 
 GitHub applies rate limits to unauthenticated API requests. If the limit is reached, wait until GitHub resets it and try again. Very large repository trees may also exceed the application's current request or entry limits.
